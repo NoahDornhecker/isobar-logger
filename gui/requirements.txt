@@ -1,0 +1,9 @@
+PyQt6
+qtpy
+pyqtgraph>=0.13
+numpy
+pyserial
+# optional, only used for unit labels if present:
+# pint
+# optional, for publishing to a pyleco DataLogger (settings panel, LECO):
+# pyleco

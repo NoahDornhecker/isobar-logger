@@ -1,0 +1,18 @@
+{
+ "outer_mm": [
+  76.4,
+  56.4,
+  28.4
+ ],
+ "oled_height_mm": 33.4,
+ "plate_mm": 4.0,
+ "grams": {
+  "base": 18,
+  "lid": 26,
+  "wall_plate": 17,
+  "lid_oled": 30,
+  "oled_test": 2
+ },
+ "vent_mm2": 370.0,
+ "usb_recess_mm": 6.3
+}

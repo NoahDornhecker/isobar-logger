@@ -1,0 +1,5 @@
+# only for tools/clip_force.py
+-r requirements.txt
+gmsh
+scikit-fem
+pypardiso

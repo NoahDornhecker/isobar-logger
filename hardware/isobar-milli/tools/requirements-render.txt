@@ -1,0 +1,6 @@
+# figures; bpy only installs on the exact Python version it was built for
+# (bpy 5.3.1 needs Python 3.13). Alternative: install Blender and set BLENDER=/path/to/blender
+-r requirements.txt
+bpy>=5.1
+pillow>=10
+matplotlib

@@ -1,0 +1,8 @@
+# model, print files and fit check
+cadquery>=2.5
+shapely>=2.0
+contourpy
+numpy
+trimesh
+scipy
+networkx

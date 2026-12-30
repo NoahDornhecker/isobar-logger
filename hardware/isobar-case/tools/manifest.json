@@ -1,0 +1,20 @@
+{
+ "check": "731273d64d6b4bb4",
+ "figure:01_closed": "51ea919a35d0d4e3",
+ "figure:02_open": "ab88d56a8b8e8e5f",
+ "figure:03_top": "687ebca67752450d",
+ "figure:04_sensor_corner": "7fcfac492ee14eb6",
+ "figure:05_underside": "10b31362259b6378",
+ "figure:06_lid_inside": "2ebfed91b76f3d0d",
+ "figure:07_board_layout": "aaecaf11e3758fb8",
+ "figure:08_section_sensor": "6bcd22e4f6a9f0af",
+ "figure:09_section_screw": "a03f8dc1c449cf6c",
+ "figure:10_section_led": "72c9a509adb0c51b",
+ "figure:11_wall_plate": "251b2746825be2b7",
+ "figure:12_on_the_wall": "a720ff01d9e8b44f",
+ "figure:13_oled": "3560cc4246344a3c",
+ "figure:14_oled_lid_inside": "ed211bf507dc70db",
+ "figure:15_oled_layout": "ad7663e91b393ac8",
+ "figure:16_oled_section": "45bea30e350ab21a",
+ "parts": "6872808a06171c87"
+}

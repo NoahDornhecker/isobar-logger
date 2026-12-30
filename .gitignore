@@ -1,0 +1,18 @@
+# --- Recorded data: the GUI saves its CSV files here (hundreds of MB each) ---
+/*.csv
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+
+# --- PlatformIO build output and generated editor files ---
+firmware/.pio/
+firmware/.vscode/.browse.c_cpp.db*
+firmware/.vscode/c_cpp_properties.json
+firmware/.vscode/launch.json
+firmware/.vscode/ipch/
+
+# --- OS / editor clutter ---
+Thumbs.db
+desktop.ini
+.DS_Store
