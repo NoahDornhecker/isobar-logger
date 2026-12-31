@@ -112,7 +112,7 @@ Values are snapped down to the nearest valid setting. `#INFO` reports what was a
 
 ## Cases
 
-There are three independent 3D-printed cases. Their names follow the SI prefixes.
+There are three independent 3D-printed cases. Their names follow the SI prefixes. The Isobar and the Isobar micro are also [on Printables](https://www.printables.com/model/1992621-isobar-case-for-a-bmp581-pressure-logger-xiao-esp3).
 
 | Case | Board | Size | State |
 |---|---|---|---|
