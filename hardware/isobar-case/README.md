@@ -100,7 +100,8 @@ Use the screws. In the first print the snap fit alone let go too easily. With th
 | `stl/isobar_case_oled_test.stl` | any | display area only, to check the fit |
 
 - Colours in the figures: Prusament PETG Neon Green Transparent for the lid, Galaxy Black for the base and wall plate.
-- 0.4 mm nozzle, 0.2 mm layers, 3 walls, no supports. The files are already oriented.
+- 0.4 mm nozzle, 0.2 mm layers, 3 walls. The files are already oriented.
+- Supports: the first print had organic supports in the USB opening of the lid, and nowhere else.
 - PETG can bond too well to smooth PEI. Use a textured sheet or a glue stick, above all for the lid.
 - Print the base first and try your perfboard in it.
 - For a dark lid set `LED_SKIN = 0`. That leaves an open 3 mm hole, which also takes a 3 mm light guide.
