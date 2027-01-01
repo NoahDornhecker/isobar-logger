@@ -15,6 +15,8 @@ hardware/   3D-printed cases for a BMP581 board (CadQuery models, print files, w
 
 ## Firmware
 
+**Ready-made firmware:** the [releases page](https://github.com/NoahDornhecker/isobar-logger/releases/latest) has files for every board, with instructions for installing them. To build it yourself:
+
 ```
 cd firmware
 pio run -e teensy41 -t upload    # Teensy 4.1 (the default environment)
