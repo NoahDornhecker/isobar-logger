@@ -2,9 +2,14 @@
 
 High-rate pressure logger for the BMP280, BME280 and BMP581 on a Teensy 4.1, Raspberry Pi Pico or XIAO ESP32-C6. The data comes over USB or, with the XIAO, over WiFi.
 
+<p align="center"><img src="gui/images/viewer.png" alt="The viewer with a recording of a door being opened and closed" width="90%"></p>
+
+*The viewer with a recording of a BMP581: a door being opened and closed, and below it one closing at full resolution.*
+
 ```
 firmware/   PlatformIO project (Teensy 4.1, Pico, Pico W, Pico 2, Pico 2 W, XIAO ESP32-C6), one build per board for all sensors and settings
 gui/        Standalone PyQt6 viewer: DataLogger plot widgets + settings panel; optional LECO publishing (pyleco)
+android/    The viewer as an Android app, over USB or WiFi
 hardware/   3D-printed cases for a BMP581 board (CadQuery models, print files, wiring): two for a Pico and one for a XIAO ESP32-C6
 ```
 
@@ -275,6 +280,16 @@ Turn on **Publish live values** in the LECO section of the settings panel. This 
 - The DataLogger's value at time τ covers roughly the 50 ms ending 25 ms before τ (serial batching and the publish interval). The full-rate data stays in the viewer and its CSV, on the same time axis.
 - Publishing never blocks the recording. Without a proxy server the messages are simply dropped (ZeroMQ cannot tell), so check the DataLogger when setting up.
 
+## Android app (`android/`)
+
+The viewer for the phone: the same boards, files and analysis, over WiFi (XIAO) or a USB cable, and it goes on recording with the screen off. It needs Android 8 or newer; the boards need no other firmware. Installation, differences from the desktop viewer and how to build it are in [android/README.md](android/README.md).
+
+<p align="center">
+<img src="android/images/plots.png" alt="Plots in the app" width="30%">
+<img src="android/images/events.png" alt="Detected pulses in the app" width="30%">
+<img src="android/images/analysis.png" alt="Noise analysis in the app" width="30%">
+</p>
+
 ## Datasheet numbers used (`gui/sensor_specs.py`)
 
 - **BMP280:** conversion time typ = 1 + 2·osr_t + 2·osr_p + 0.5 ms. Pressure noise (Pa RMS) by OSR and IIR is taken from the datasheet table; ×1 with IIR off gives 3.3 Pa.
@@ -283,6 +298,6 @@ Turn on **Publish live values** in the LECO section of the settings panel. This 
 
 ## Licence
 
-- **Firmware and viewer:** MIT, see [LICENSE](LICENSE).
+- **Firmware, viewer and Android app:** MIT, see [LICENSE](LICENSE).
 - **All three cases** (`hardware/isobar-case/`, `hardware/isobar-milli/` and `hardware/isobar-micro/`: models, print files, figures and text): [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), see the LICENSE in each folder ([Isobar](hardware/isobar-case/LICENSE), [milli](hardware/isobar-milli/LICENSE), [micro](hardware/isobar-micro/LICENSE)). You may print, change, share and sell them as long as you credit Noah Dornhecker. The scripts in their `tools/` folders are MIT.
-- **From others, under their own licences:** the plot widgets in `gui/datalogger_plots/` (MIT, Benedikt Burger), the Barlow fonts in `gui/fonts/` (SIL OFL 1.1) and the display font in `firmware/src/screen_fonts.h` (DejaVu Sans, [licence](firmware/LICENSE_DEJAVU)).
+- **From others, under their own licences:** the plot widgets in `gui/datalogger_plots/` (MIT, Benedikt Burger), the Barlow fonts in `gui/fonts/` and the app (SIL OFL 1.1) and the display font in `firmware/src/screen_fonts.h` (DejaVu Sans, [licence](firmware/LICENSE_DEJAVU)).

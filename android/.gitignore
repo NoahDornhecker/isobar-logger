@@ -1,0 +1,10 @@
+build/
+.gradle/
+.idea/
+local.properties
+*.iml
+__pycache__/
+# the key that signs the app stays outside the repository
+*.jks
+*.keystore
+keystore.properties

@@ -2,6 +2,8 @@ PyQt6
 qtpy
 pyqtgraph>=0.13
 numpy
+pandas
+scipy
 pyserial
 # optional, only used for unit labels if present:
 # pint

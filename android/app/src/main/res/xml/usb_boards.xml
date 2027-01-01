@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <usb-device vendor-id="5824" />  <!-- 0x16C0 PJRC: Teensy -->
+    <usb-device vendor-id="11914" />  <!-- 0x2E8A Raspberry Pi: Pico -->
+    <usb-device vendor-id="12346" />  <!-- 0x303A Espressif: XIAO ESP32-C6 -->
+</resources>

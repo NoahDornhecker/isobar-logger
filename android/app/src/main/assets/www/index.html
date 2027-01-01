@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Isobar Logger</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="top">
+  <button id="port" class="port" aria-label="Choose the board"><i class="dot"></i><span id="portName">Isobar Logger</span></button>
+  <button id="note" class="icon" aria-label="Add a note at this moment"></button>
+  <button id="connect" class="primary">Connect</button>
+  <button id="more" class="icon" aria-label="Menu"></button>
+</header>
+<div id="alarm" hidden></div>
+<section id="readout" aria-label="Live values">
+  <div class="big"><span id="p">–</span><small>Pa</small></div>
+  <dl id="values"></dl>
+</section>
+<main id="main">
+  <section id="plots" class="tab"></section>
+  <section id="events" class="tab side"></section>
+  <section id="analysis" class="tab side"></section>
+  <section id="settings" class="tab side"></section>
+</main>
+<footer id="status"><button id="statusText"></button><button id="statusMore"></button></footer>
+<nav id="nav"></nav>
+<div id="toasts" aria-live="polite"></div>
+<div id="sheets"></div>
+<script src="util.js"></script>
+<script src="plot.js"></script>
+<script src="settings.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
