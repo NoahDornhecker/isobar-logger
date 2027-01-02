@@ -10,7 +10,7 @@ The desktop viewer (`gui/`) of the Isobar Logger as an Android app: the same boa
 
 **Needs** Android 8 or newer with an up-to-date Android System WebView, and for a cable connection a phone that supports USB host (OTG).
 
-**State:** the engine is tested against the desktop viewer and an emulated board (see [Tests](#tests)). Version 1.2 runs on a phone with a XIAO at the full 493 samples per second, over WiFi and over USB. (Version 1.0 only reached 335 over USB; see [USB and the XIAO](#usb-and-the-xiao) for the cause.)
+**State:** the engine is tested against the desktop viewer and an emulated board (see [Tests](#tests)). Version 1.3 runs on a phone with a XIAO at the full 493 samples per second, over WiFi and over USB. (Version 1.0 only reached 335 over USB; see [USB and the XIAO](#usb-and-the-xiao) for the cause.)
 
 ## Install
 
