@@ -49,7 +49,6 @@ import logging
 import math
 import os
 import queue
-import socket
 import sys
 import threading
 import time
@@ -61,19 +60,33 @@ from pyqtgraph.dockarea import DockArea
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Signal, Slot
 
-import serial
 import serial.tools.list_ports
 
 from datalogger_plots.multi_plot_widget import MultiPlotWidget
 from datalogger_plots.plot_widget import PlotGroupWidget
 from datalogger_plots.single_plot_widget import SinglePlotWidget
 import boards
+import clocksync
+import correction
+import parquet
 import theme
 import wifi
 from leco import LecoPublisher, LecoSettings
-from recording import AutoSaver, RecordingSettings, read_records
+from links import (  # noqa: F401
+    DEFAULT_SETTINGS, ESPRESSIF_VID, Link, SerialLink, WifiLink, parse_kv, settings_to_command, settings_to_command2,
+)
+from recording import AutoSaver, read_records
+from recording_settings import RecordingSettings
 from events import EventDetector, EventLog, Markers, clock_text, mean_spacing, read_events, write_events
 from analysis import AnalysisPanel
+from correction_settings import CorrectionSettings
+import correction_settings
+from simulator import SimLink
+from store import (  # noqa: F401
+    FILTER_KEYS, KEYS1, RAW_KEYS, STORE_KEYS, DataStore, TimeBase, lsb, moving_mean, to_columns,
+    utc_midnight, window_means,
+)
+from version import APP_VERSION
 from dropouts import Dropouts, summary
 from alarms import AlarmMonitor, AlarmSettings, PULSE_SHOW_S, STOPPED_S
 from wifi import WifiSettings
@@ -84,47 +97,26 @@ log.addHandler(logging.StreamHandler())
 log.setLevel(logging.INFO)
 
 SIM_PORT = "SIMULATOR"
-RAW_KEYS = ("t", "p", "T", "RH", "dt", "seq")  # what the board delivers (and the files hold)
-FILTER_KEYS = ("p_lp", "p_hp")  # display filters, computed in the viewer
-STORE_KEYS = RAW_KEYS + FILTER_KEYS  # columns of one sensor's store
-KEYS1 = STORE_KEYS + ("dp12", "pavg")  # sensor 1 store, plus difference to and average with sensor 2
 CH2_KEYS = {f"{k}2": k for k in STORE_KEYS}  # public name -> column of the sensor 2 store
 KEYS = STORE_KEYS + tuple(CH2_KEYS) + ("dp12", "pavg")  # what the plots can show
-UNITS = {"t": "s", "p": "Pa", "T": "°C", "RH": "%", "dt": "ms", "dp12": "Pa", "pavg": "Pa", "p_lp": "Pa", "p_hp": "Pa"}
+UNITS = {"t": "s", "p": "Pa", "T": "°C", "RH": "%", "dt": "ms", "dp12": "Pa", "pavg": "Pa", "p_lp": "Pa", "p_hp": "Pa", "p_tc": "Pa"}
 UNITS.update({f"{k}2": u for k, u in UNITS.items() if k in STORE_KEYS})
 # Plot titles follow the selected channels (see plot_title).
 TITLES = {"t": "Time", "p": "Pressure", "T": "Temperature", "RH": "Humidity",
           "dt": "Sample spacing", "seq": "Sample number", "dp12": "Pressure difference (1 − 2)",
           "pavg": "Pressure, average of 1 and 2",
           "p_lp": "Pressure, low-passed", "p_hp": "Pressure, high-passed",
+          "p_tc": "Pressure, temperature-corrected",
           "index": "Index"}
 TITLES.update({f"{k}2": f"{TITLES[k]} (sensor 2)" for k in STORE_KEYS})
 DEFAULT_FILTERS = {"lp_s": 0.1, "hp_s": 10.0}  # display filter times (s)
+FILE_FILTER = "Recordings (*.csv *.csv.gz *.parquet);;All files (*)"
 DIFF_MAX_GAP_S = 0.1  # no p - p2 where sensor 2 has a gap longer than this
 # Boards the firmware runs on (#INFO board=...): display name, highest chip-select pin.
 BOARDS = {"teensy41": ("Teensy 4.1", 54), "pico": ("Raspberry Pi Pico", 28),
           "pico2": ("Raspberry Pi Pico 2", 28), "xiao_c6": ("XIAO ESP32-C6", 21), "sim": ("Simulator", 54)}
 CS_HINTS = {"xiao_c6": "Free pins: 0, 1, 2, 21 (D0–D3) and 16, 17 (D6, D7)."}
-ESPRESSIF_VID = 0x303A
 USB_VIDS = (0x16C0, 0x2E8A, ESPRESSIF_VID)  # PJRC (Teensy), Raspberry Pi (Pico), Espressif (XIAO)
-
-DEFAULT_SETTINGS: dict[str, Any] = {
-    "sensor": "auto",
-    "bus": "i2c",
-    "addr": "auto",
-    "cs": 10,
-    "clk_khz": 0,
-    "osr_p": 1,
-    "osr_t": 1,
-    "osr_h": 1,  # BME280 humidity, 0 = off; ignored by the other sensors
-    "iir": 0,
-    "rate": 0.0,  # 0 = max
-    # second sensor; it uses the acquisition settings above
-    "s2_mode": "auto",  # off | auto | bmp280 | bme280 | bmp581; auto: use a second sensor if one is found
-    "s2_bus": "i2c",
-    "s2_addr": "auto",
-    "s2_cs": 9,
-}
 
 
 def plot_title(plot: Any) -> str:
@@ -142,28 +134,6 @@ def plot_title(plot: Any) -> str:
     return f"{name(y_key)} vs {name(x_key)}"
 
 
-def settings_to_command(s: dict[str, Any]) -> str:
-    return (
-        f"set sensor={s['sensor']} bus={s['bus']} addr={s['addr']} cs={int(s['cs'])} "
-        f"clk={int(s['clk_khz']) * 1000} osr_p={int(s['osr_p'])} osr_t={int(s['osr_t'])} "
-        f"osr_h={int(s.get('osr_h', 1))} iir={int(s['iir'])} rate={float(s['rate']):g}"
-    )
-
-
-def settings_to_command2(s: dict[str, Any]) -> str:
-    """'set2 ...' for the second sensor: its own connection, the shared acquisition settings."""
-    s = {**DEFAULT_SETTINGS, **s}
-    if s["s2_mode"] == "off":
-        return "set2 sensor=off"
-    return settings_to_command(
-        {**s, "sensor": s["s2_mode"], "bus": s["s2_bus"], "addr": s["s2_addr"], "cs": s["s2_cs"]}
-    ).replace("set ", "set2 ", 1)
-
-
-def parse_kv(line: str) -> dict[str, str]:
-    return dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
-
-
 def osr_text(info: dict[str, str]) -> str:
     """'×p / ×T', plus ' / ×H' when a BME280 measures humidity."""
     text = f"×{info.get('osr_p')} / ×{info.get('osr_t')}"
@@ -172,725 +142,35 @@ def osr_text(info: dict[str, str]) -> str:
     return text
 
 
-# --------------------------------------------------------------------------- data
+class Reader(QtCore.QThread):
+    """Runs a link to a board (links.py) and brings what it reports into the GUI thread."""
 
-
-def _minmax_chunks(data: np.ndarray, a: int, b: int, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """First index, min and max of consecutive chunks of k samples of data[a:b] (last one partial)."""
-    c = (b - a) // k
-    block = data[a : a + c * k].reshape(c, k)
-    starts, lo, hi = a + k * np.arange(c), np.fmin.reduce(block, axis=1), np.fmax.reduce(block, axis=1)
-    if a + c * k < b:
-        seg = data[a + c * k : b]
-        starts = np.append(starts, a + c * k)
-        lo, hi = np.append(lo, np.fmin.reduce(seg)), np.append(hi, np.fmax.reduce(seg))
-    return starts, lo, hi
-
-
-def _interleave(starts, lo, hi) -> tuple[np.ndarray, np.ndarray]:
-    """Two points per chunk at its first index: the minimum, then the maximum."""
-    idx = np.repeat(np.asarray(starts, dtype=np.int64), 2)
-    val = np.empty(len(idx))
-    val[0::2], val[1::2] = lo, hi
-    return idx, val
-
-
-class _Envelope:
-    """Min/max pyramid of one column, so long records plot without scanning every sample.
-
-    Level L holds the min and max of consecutive chunks of BASE * 4**L samples. It is
-    extended incrementally as data arrives; a query over any index range then needs only
-    a few thousand chunk values plus the partial chunks at both ends (read raw), and still
-    contains every extremum (the same picture as pyqtgraph's "peak" downsampling). Finer
-    chunks are cheap to compute from the raw data on the fly, so they are not kept
-    (memory: about 1 % of the column).
-    """
-
-    BASE = 256
-    LEVELS = 8  # chunks of up to 256 * 4**7 = 4.2 M samples
-
-    def __init__(self) -> None:
-        self.mins = [np.empty(0) for _ in range(self.LEVELS)]
-        self.maxs = [np.empty(0) for _ in range(self.LEVELS)]
-        self.count = [0] * self.LEVELS  # complete chunks per level
-
-    def chunk(self, level: int) -> int:
-        return self.BASE * 4**level
-
-    @staticmethod
-    def _store(arr: np.ndarray, at: int, values: np.ndarray) -> np.ndarray:
-        need = at + len(values)
-        if need > len(arr):
-            grown = np.empty(max(need, 2 * len(arr), 64))
-            grown[:at] = arr[:at]
-            arr = grown
-        arr[at:need] = values
-        return arr
-
-    def update(self, data: np.ndarray) -> None:
-        """Bring the pyramid up to date with `data` (the column's first n values)."""
-        src_min = src_max = data
-        size = self.BASE
-        for lv in range(self.LEVELS):
-            done, total = self.count[lv], len(src_min) // size
-            if total > done:
-                lo, hi = src_min[done * size : total * size], src_max[done * size : total * size]
-                new_min = np.fmin.reduce(lo.reshape(-1, size), axis=1)
-                new_max = np.fmax.reduce(hi.reshape(-1, size), axis=1)
-                self.mins[lv] = self._store(self.mins[lv], done, new_min)
-                self.maxs[lv] = self._store(self.maxs[lv], done, new_max)
-                self.count[lv] = total
-            src_min, src_max = self.mins[lv][: self.count[lv]], self.maxs[lv][: self.count[lv]]
-            size = 4
-
-    def truncate(self, index: int) -> None:
-        """Forget the chunks from sample `index` on (their values changed)."""
-        for lv in range(self.LEVELS):
-            self.count[lv] = min(self.count[lv], index // self.chunk(lv))
-
-    def query(self, data: np.ndarray, a: int, b: int, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Chunks (first index, min, max) of data[a:b], using the largest stored chunk size <= k (>= BASE)."""
-        lv = 0
-        while lv < self.LEVELS - 1 and self.chunk(lv + 1) <= k:
-            lv += 1
-        k = self.chunk(lv)
-        ca, cb = -(-a // k), b // k
-        if cb <= ca:  # no complete chunk inside
-            return _minmax_chunks(data, a, b, b - a)
-        parts = []
-        if a < ca * k:  # partial chunk at the start
-            parts.append(_minmax_chunks(data, a, ca * k, ca * k - a))
-        parts.append((np.arange(ca, cb) * k, self.mins[lv][ca:cb], self.maxs[lv][ca:cb]))
-        if cb * k < b:  # partial chunk at the end
-            parts.append(_minmax_chunks(data, cb * k, b, b - cb * k))
-        return tuple(np.concatenate(x) for x in zip(*parts))  # type: ignore[return-value]
-
-
-class DataStore:
-    """Append-only column store backed by growing numpy arrays."""
-
-    # Ranges up to this many samples (or 4 per pixel) are returned raw; longer ones as a
-    # min/max envelope of 1 to 4 chunks per pixel.
-    RAW_LIMIT = 8000
-    # Columns that need no more than float32 (saves memory on long records). t, p and seq
-    # stay float64: t needs microseconds at 1e5 s, p and seq must stay exact.
-    FLOAT32 = {"T", "RH", "dt", "dp12", "p_hp"}
-
-    def __init__(self, keys: Iterable[str] = KEYS1, capacity: int = 1 << 16) -> None:
-        self.keys = tuple(keys)
-        self.clear(capacity)
-
-    def _dtype(self, key: str):
-        return np.float32 if key in self.FLOAT32 else np.float64
-
-    def clear(self, capacity: int = 1 << 16) -> None:
-        self._cap = capacity
-        self._buf = {k: np.empty(capacity, dtype=self._dtype(k)) for k in self.keys}
-        self.n = 0
-        self._env: dict[str, _Envelope] = {}
-        # Index where the current time base starts. "t" restarts at 0 when the
-        # port is reconnected without clearing, so it is only sorted from here on.
-        self._run_start = 0
-
-    def extend(self, cols: dict[str, np.ndarray]) -> None:
-        m = len(cols["t"])
-        if m and self.n and cols["t"][0] < self._buf["t"][self.n - 1]:
-            self._run_start = self.n
-        need = self.n + m
-        if need > self._cap:
-            new_cap = max(need, 2 * self._cap)
-            for k in self.keys:
-                nb = np.empty(new_cap, dtype=self._dtype(k))
-                nb[: self.n] = self._buf[k][: self.n]
-                self._buf[k] = nb
-            self._cap = new_cap
-        for k in self.keys:
-            self._buf[k][self.n : need] = cols[k] if k in cols else np.nan
-        self.n = need
-
-    def get(self, key: str, start: Optional[int] = None, stop: Optional[int] = None) -> np.ndarray:
-        return self._buf[key][: self.n][start:stop]
-
-    def drop_front(self, k: int) -> None:
-        """Forget the first k samples (memory limit; they are on disk by then)."""
-        k = min(max(k, 0), self.n)
-        if k == 0:
-            return
-        m = self.n - k
-        for key in self.keys:
-            self._buf[key][:m] = self._buf[key][k : self.n].copy()
-        self.n = m
-        self._run_start = max(self._run_start - k, 0)
-        self._env = {}  # rebuilt on the next long query
-
-    def put(self, key: str, start: int, values: np.ndarray) -> None:
-        self._buf[key][start : start + len(values)] = values
-        if key in self._env:
-            self._env[key].truncate(start)
-
-    def index_at(self, t: float) -> int:
-        """Index of the first sample at or after time `t` (within the current time base)."""
-        tt = self._buf["t"][self._run_start : self.n]
-        return self._run_start + int(np.searchsorted(tt, t, side="left"))
-
-    def start_of_last(self, seconds: float) -> Optional[int]:
-        """Index of the first sample within the last `seconds` (None: everything)."""
-        if seconds <= 0 or self.n == 0:
-            return None
-        t = self._buf["t"][self._run_start : self.n]
-        return self._run_start + int(np.searchsorted(t, t[-1] - seconds, side="left"))
-
-    def envelope(self, key: str, a: int, b: int, width: int) -> tuple[np.ndarray, np.ndarray]:
-        """Indices and values to plot `key` over [a, b) on `width` pixels: raw if short,
-        else a min/max envelope (two points per chunk, 1 to 4 chunks per pixel)."""
-        data = self._buf[key][: self.n]
-        m = b - a
-        if m <= max(self.RAW_LIMIT, 4 * width):
-            return np.arange(a, b), data[a:b]
-        k = m // width
-        if k < _Envelope.BASE:  # fine chunks: cheap enough from the raw data
-            return _interleave(*_minmax_chunks(data, a, b, k))
-        env = self._env.get(key)
-        if env is None:
-            env = self._env[key] = _Envelope()
-        env.update(data)
-        return _interleave(*env.query(data, a, b, k))
-
-    def limits(self, key: str) -> tuple[float, float]:
-        """Min and max of the whole column (NaN if empty)."""
-        if self.n == 0:
-            return math.nan, math.nan
-        _, v = self.envelope(key, 0, self.n, 64)
-        if not np.isfinite(v).any():
-            return math.nan, math.nan
-        return float(np.nanmin(v)), float(np.nanmax(v))
-
-
-def window_means(t: np.ndarray, x: np.ndarray, cs: np.ndarray, ref: float, window: float, first: int) -> np.ndarray:
-    """Causal moving average of x over (t_i - window, t_i] for i >= first.
-
-    cs is the running sum of x - ref (cs[i] = sum of x[:i+1] - ref), so every window costs
-    one search and one subtraction however long it is. Exact for uneven spacing and gaps:
-    windows are found by time."""
-    if window <= 0:
-        return np.asarray(x[first:], dtype=np.float64)
-    k = np.arange(first, len(x))
-    s = np.searchsorted(t, t[first:] - window, side="right")
-    return (cs[k] - cs[s] + (x[s] - ref)) / (k - s + 1) + ref
-
-
-def moving_mean(t: np.ndarray, x: np.ndarray, window: float, first: int = 0) -> np.ndarray:
-    """window_means for a plain array (computes the running sum itself)."""
-    ref = float(x[0])
-    return window_means(t, x, np.cumsum(np.asarray(x, dtype=np.float64) - ref), ref, window, first)
-
-
-def utc_midnight(epoch: float) -> float:
-    """Epoch time of the midnight (UTC) that starts the UTC day of `epoch`."""
-    return float(epoch - epoch % 86400)
-
-
-class TimeBase:
-    """One unwrapped time axis for both sensors: seconds since midnight UTC.
-
-    That is the time base of the pyleco DataLogger ("time": seconds since midnight UTC of
-    the day it started collecting), so both records line up directly.
-
-    Both stream micros() stamps of the same board clock (32 bit, wraps every 71.6 min).
-    Each sensor is unwrapped separately, relative to the first stamp of the run, so the
-    two time axes line up. A run is anchored to the PC clock when its first batch arrives
-    (the newest sample of that batch is taken as "now"); from then on the board's clock
-    counts, so the spacing stays exact. `midnight` is the midnight of the day the record
-    started: after midnight t keeps counting past 86400 instead of jumping back. A new run
-    (streaming restarted) never starts before the last one ended.
-    """
-
-    def __init__(self, t_end: Optional[float] = None, midnight: Optional[float] = None) -> None:
-        self.t_end = t_end  # None: nothing recorded yet
-        self.midnight = midnight  # epoch s; set by the first sample of the record
-        self.new_run()
-
-    def new_run(self) -> None:
-        self.origin_raw: Optional[int] = None
-        self.origin_t = 0.0
-        self.last_raw: dict[int, int] = {}
-        self.last_u: dict[int, int] = {}
-
-    def unwrap(self, ch: int, raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
-        """Times (s), spacings (us) and whether this is the sensor's first batch of the run."""
-        if self.origin_raw is None:
-            self.origin_raw = int(raw[0])
-            now = time.time()
-            if self.midnight is None:
-                self.midnight = utc_midnight(now)
-            span = ((int(raw[-1]) - int(raw[0])) % (1 << 32)) / 1e6
-            self.origin_t = now - self.midnight - span
-            if self.t_end is not None:
-                self.origin_t = max(self.origin_t, self.t_end)
-        first = ch not in self.last_raw
-        if first:
-            prev_raw = int(raw[0])
-            # signed: the other sensor's first stamp may be slightly earlier than the origin
-            prev_u = ((int(raw[0]) - self.origin_raw + (1 << 31)) % (1 << 32)) - (1 << 31)
-        else:
-            prev_raw, prev_u = self.last_raw[ch], self.last_u[ch]
-        d = np.diff(raw, prepend=prev_raw) % (1 << 32)
-        u = prev_u + np.cumsum(d)
-        self.last_raw[ch] = int(raw[-1])
-        self.last_u[ch] = int(u[-1])
-        t = self.origin_t + u / 1e6
-        self.t_end = float(t[-1]) if self.t_end is None else max(self.t_end, float(t[-1]))
-        return t, d, first
-
-
-# ------------------------------------------------------------------------ sources
-
-
-class _Reader(QtCore.QThread):
-    batch = Signal(object)  # (sensor 1|2, int64 array (m, 5): seq, t_us, p_raw, T_raw, H_raw (-1: none))
-    message = Signal(str)  # '#...' lines
+    batch = Signal(object)  # see Link for what they carry
+    message = Signal(str)
     failed = Signal(str)
+    linked = Signal(bool, str)
+    signal_strength = Signal(int)
+    clock = Signal(object)
 
-    def __init__(self, init_commands: list[str], parent=None) -> None:
+    def __init__(self, link: Link, parent=None) -> None:
         super().__init__(parent)
-        self._stop = False
-        self._cmds: "queue.Queue[str]" = queue.Queue()
-        for c in init_commands:
-            self._cmds.put(c)
+        self.link = link
+        link.on_batch, link.on_message, link.on_failed = self.batch.emit, self.message.emit, self.failed.emit
+        link.on_linked, link.on_signal, link.on_clock = self.linked.emit, self.signal_strength.emit, self.clock.emit
+
+    def run(self) -> None:
+        self.link.run()
 
     def stop(self) -> None:
-        self._stop = True
+        self.link.stop()
 
     def send(self, cmd: str) -> None:
-        self._cmds.put(cmd)
+        self.link.send(cmd)
 
-
-class _LineReader(_Reader):
-    """Turns the board's text lines into batches and messages (USB and WiFi)."""
-
-    EMIT_S = 0.02
-
-    def __init__(self, init_commands: list[str], parent=None) -> None:
-        super().__init__(init_commands, parent)
-        self._buf = b""
-        self._rows: dict[int, list[tuple[int, int, int, int, int]]] = {1: [], 2: []}
-        self._last_emit = time.monotonic()
-        self._skip: dict[int, int] = {}  # sensor -> last number received; repeated lines up to it are dropped
-        self._newest: dict[int, int] = {}
-
-    def _flush(self) -> None:
-        for ch in (1, 2):
-            if self._rows[ch]:
-                self._newest[ch] = self._rows[ch][-1][0]
-                self.batch.emit((ch, np.asarray(self._rows[ch], dtype=np.int64)))
-                self._rows[ch] = []
-
-    def _control(self, line: str) -> None:
-        self.message.emit(line)
-
-    def _feed(self, chunk: bytes) -> None:
-        *lines, self._buf = (self._buf + chunk).split(b"\n")
-        for ln in lines:
-            ln = ln.strip()
-            if not ln:
-                continue
-            if ln.startswith(b"#"):
-                self._flush()  # keep order: data before the message stays before it
-                self._control(ln.decode(errors="replace"))
-                continue
-            ch = 1
-            if ln.startswith(b"2:"):  # second sensor
-                ch, ln = 2, ln[2:]
-            parts = ln.split(b",")
-            if len(parts) not in (4, 5):  # H_raw only from a BME280 with humidity on
-                continue
-            try:
-                h = int(parts[4]) if len(parts) == 5 else -1
-                row = (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), h)
-            except ValueError:
-                continue
-            if ch in self._skip:
-                if row[0] <= self._skip[ch]:
-                    continue
-                del self._skip[ch]
-            self._rows[ch].append(row)
-
-    def _emit_due(self) -> None:
-        now = time.monotonic()
-        if (self._rows[1] or self._rows[2]) and now - self._last_emit > self.EMIT_S:
-            self._flush()
-            self._last_emit = now
-
-
-class SerialReader(_LineReader):
-    def __init__(self, port: str, init_commands: list[str], parent=None) -> None:
-        super().__init__(init_commands, parent)
-        self.port = port
-
-    def run(self) -> None:
-        try:
-            ser = serial.Serial(timeout=0.01)
-            ser.port = self.port
-            if boards.vid(self.port) == ESPRESSIF_VID:
-                ser.rts = False  # RTS without DTR resets this board, which happens when Windows closes the port
-            ser.open()
-        except Exception as exc:
-            self.failed.emit(f"Cannot open {self.port}: {exc}")
-            return
-        try:
-            ser.write(b"x\n")
-            time.sleep(0.1)
-            ser.reset_input_buffer()
-            while not self._stop:
-                while not self._cmds.empty():
-                    ser.write(self._cmds.get().encode() + b"\n")
-                chunk = ser.read(max(1, ser.in_waiting))
-                if chunk:
-                    self._feed(chunk)
-                self._emit_due()
-            self._flush()
-        except Exception as exc:
-            self.failed.emit(f"Serial error: {exc}")
-        finally:
-            try:
-                ser.write(b"x\n")
-                ser.close()
-            except Exception:
-                pass
-
-
-class WifiReader(_LineReader):
-    """A board on the network (firmware/src/net.h).
-
-    The first connection has to work within FIRST_S. After that a lost connection is set up again
-    until the viewer disconnects. The board keeps the samples of about the last 7 s, so short
-    interruptions leave no hole: "resume" continues where the data stopped.
-    """
-
-    linked = Signal(bool, str)  # connected again / connection lost, address
-    signal_strength = Signal(int)  # dBm, about once a second
-
-    FIRST_S = 20.0  # a board that was just switched on or used over USB has to join the network first
-    SILENT_S = 4.0  # the board sends at least one line per second
-    RESUME_S = 1800.0  # longer interruptions start a new run (the board's clock wraps after 71 min)
-
-    def __init__(self, address: str, config: list[str], init_commands: list[str], board_id: str = "",
-                 parent=None) -> None:
-        super().__init__([], parent)
-        self.address = address
-        self.config = config  # sent when the board starts a new run by itself (it was switched off)
-        self.first_commands = init_commands
-        self.board_id = board_id  # expected; from the first connection on it must stay the same
-        self._ended: Optional[str] = None  # the board said goodbye
-        self._resumed: Optional[bool] = None
-
-    def _control(self, line: str) -> None:
-        if line.startswith("#LINK"):
-            try:
-                self.signal_strength.emit(int(parse_kv(line)["rssi"]))
-            except (KeyError, ValueError):
-                pass
-        elif line.startswith("#BYE"):
-            self._ended = line[4:].strip()
-        elif line.startswith("#RESUME"):
-            self._resumed = line.split()[-1] == "1"
-        else:
-            self.message.emit(line)
-
-    def _open(self) -> socket.socket:
-        """Connect and read the greeting. Raises OSError if there is no such board."""
-        sock = socket.create_connection(wifi.split_address(self.address),
-                                        timeout=0.7 if self._connected_before else 2)
-        try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.settimeout(2)
-            line = b""
-            while not line.endswith(b"\n"):
-                c = sock.recv(1)  # byte by byte: samples may follow directly
-                if not c or len(line) > 200:
-                    raise OSError("no Isobar Logger answers there")
-                line += c
-            text = line.decode(errors="replace").strip()
-            if not text.startswith("#HELLO isobar"):
-                raise OSError("no Isobar Logger answers there")
-            board_id = parse_kv(text).get("id", "")
-            if self._connected_before and board_id != self.board_id:
-                raise OSError("another board has this address now")
-            self.board_id = board_id
-            self.message.emit(text)
-            sock.settimeout(0.01)
-            return sock
-        except BaseException:
-            sock.close()
-            raise
-
-    def _find(self) -> None:
-        """The board may have got another address."""
-        for b in wifi.discover() if self.board_id else ():
-            if b["id"] == self.board_id and wifi.address_text(b) != self.address:
-                self.address = wifi.address_text(b)
-                return
-
-    def _pause(self, seconds: float) -> None:
-        end = time.monotonic() + seconds
-        while not self._stop and time.monotonic() < end:
-            time.sleep(0.05)
-
-    def run(self) -> None:
-        self._connected_before = False
-        begin = time.monotonic()
-        lost_at = 0.0
-        tries = 0
-        while not self._stop:
-            try:
-                sock = self._open()
-            except OSError as exc:
-                if not self._connected_before and time.monotonic() - begin > self.FIRST_S:
-                    self.failed.emit(f"No connection to {self.address}: {exc}")
-                    return
-                tries += 1
-                if tries % 5 == 1:  # takes a moment; every second counts while the board's buffer fills
-                    self._find()
-                self._pause(0.1)
-                continue
-            try:
-                if not self._connected_before:
-                    self._connected_before = True
-                    for c in self.first_commands:
-                        sock.sendall(c.encode() + b"\n")
-                else:
-                    self._resume(sock, time.monotonic() - lost_at)
-                self._stream(sock)
-            except OSError as exc:
-                log.info("WiFi: %s", exc)
-            finally:
-                self._flush()
-                self._close(sock)
-            if self._ended is not None:
-                self.failed.emit(f"Disconnected: {self._ended}")
-                return
-            if not self._stop:
-                lost_at = time.monotonic()
-                self.linked.emit(False, self.address)
-
-    def _resume(self, sock: socket.socket, outage: float) -> None:
-        self._buf = b""
-        self._resumed = None
-        if outage < self.RESUME_S:
-            self._skip = dict(self._newest)
-            sock.sendall(b"resume\n")
-            end = time.monotonic() + 3
-            while self._resumed is None and not self._stop:
-                if time.monotonic() > end:
-                    raise OSError("the board does not answer")
-                try:
-                    chunk = sock.recv(65536)
-                except (TimeoutError, socket.timeout):
-                    continue
-                if not chunk:
-                    raise OSError("closed by the board")
-                self._feed(chunk)
-        if not self._resumed:  # it was switched off, or the interruption was too long
-            self._skip = {}
-            self._newest = {}
-            self.message.emit("#RESTART")
-            for c in [*self.config, "s"]:
-                sock.sendall(c.encode() + b"\n")
-        self.linked.emit(True, self.address)
-
-    def _stream(self, sock: socket.socket) -> None:
-        heard = time.monotonic()
-        while not self._stop and self._ended is None:
-            while not self._cmds.empty():
-                sock.sendall(self._cmds.get().encode() + b"\n")
-            try:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    raise OSError("closed by the board")
-                heard = time.monotonic()
-                self._feed(chunk)
-            except (TimeoutError, socket.timeout):
-                if time.monotonic() - heard > self.SILENT_S:
-                    raise OSError("no sign of life from the board") from None
-            self._emit_due()
-
-    def _close(self, sock: socket.socket) -> None:
-        try:
-            if self._stop and self._ended is None:
-                sock.sendall(b"x\n")
-                sock.shutdown(socket.SHUT_WR)
-                sock.settimeout(0.3)
-                end = time.monotonic() + 0.5
-                while time.monotonic() < end and sock.recv(65536):  # until the board has closed, too
-                    pass
-        except OSError:
-            pass
-        sock.close()
-
-
-class _SimSensor:
-    """One emulated sensor. Present on the simulated bus: BMP581 at 0x47 and 0x46,
-    BMP280 at 0x76, BME280 at 0x77."""
-
-    PRESENT = {"bmp581": ("0x47", "0x46"), "bmp280": ("0x76",), "bme280": ("0x77",)}
-
-    def __init__(self, ch: int) -> None:
-        self.ch = ch
-        self.cfg = dict(DEFAULT_SETTINGS)
-        if ch == 2:
-            self.cfg["sensor"] = "off"
-        self.on = False
-        self.addr: Optional[str] = None
-        self.seq = 0
-        self.t_last: Optional[float] = None
-        # sensor 2 stands a bit farther from the doors: weaker, slightly later, own clock
-        self.gain, self.delay, self.clock = (1.0, 0.0, 1.0) if ch == 1 else (0.6, 0.012, 0.9995)
-
-    def apply(self, other_addr: Optional[str]) -> str:
-        c = self.cfg
-        tag = "" if self.ch == 1 else "2"
-        self.on = False
-        self.addr = None
-        off = f"#INFO{tag} sensor=%s chip_id=0x00 bus=none mode=- osr_p=1 osr_t=1 osr_h=0 iir=0 rate=0 " \
-              f"conv_ms=0.00 p_lsb=1 T_lsb=1 H_lsb=0 ok=0 board=sim"
-        if c["sensor"] == "off":
-            return off % "off"
-        sensor = "bmp581" if c["sensor"] == "auto" else c["sensor"]
-        free = [a for a in self.PRESENT[sensor] if a != other_addr]
-        addr = (free[0] if free else None) if c["addr"] == "auto" else c["addr"]
-        if addr is None or addr not in free:
-            return off % "none"
-        sp = SPECS[sensor]
-        c["osr_p"] = snap_down(int(c["osr_p"]), sp.osr)
-        c["osr_t"] = snap_down(int(c["osr_t"]), sp.osr)
-        c["iir"] = snap_down(int(c["iir"]), sp.iir)
-        c["osr_h"] = snap_down(int(c["osr_h"]), sp.osr_h) if sp.osr_h else 0
-        bmx = sensor in ("bmp280", "bme280")
-        self.humidity = c["osr_h"] > 0
-        conv = sp.conv_ms(c["osr_p"], c["osr_t"], c["osr_h"])
-        if bmx:
-            conv += 0.15  # I2C overhead between back-to-back forced conversions
-        fmax = 1e3 / conv
-        self.fs = (fmax if float(c["rate"]) <= 0 else min(float(c["rate"]), fmax * 0.93)) * self.clock
-        self.sigma0 = sp.noise_pa(c["osr_p"], 0)
-        k = int(c["iir"])
-        self.a = 0.0 if k == 0 else ((k - 1) / k if bmx else k / (k + 1))
-        self.p_lsb = 1 / 256 if bmx else 1 / 64
-        self.T_lsb = 0.01 if bmx else 1 / 65536
-        self.H_lsb = 1 / 1024 if sensor == "bme280" else 0.0
-        self.y = None
-        self.on = True
-        self.addr = addr
-        mode = "forced-timed" if float(c["rate"]) > 0 else ("forced-b2b" if bmx else "continuous")
-        chip_id = {"bmp581": "0x50", "bmp280": "0x58", "bme280": "0x60"}[sensor]
-        return (
-            f"#INFO{tag} sensor={sp.name} chip_id={chip_id} "
-            f"bus=sim addr={addr} mode={mode} osr_p={c['osr_p']} osr_t={c['osr_t']} osr_h={c['osr_h']} "
-            f"iir={c['iir']} rate={float(c['rate']):g} "
-            f"conv_ms={sp.conv_ms(c['osr_p'], c['osr_t'], c['osr_h']):.2f} "
-            f"p_lsb={self.p_lsb:.10g} T_lsb={self.T_lsb:.10g} H_lsb={self.H_lsb:.10g} ok=1 board=sim"
-        )
-
-    def generate(self, t_now: float, doors: list[tuple[float, float]], rng) -> Optional[np.ndarray]:
-        if self.t_last is None:
-            self.t_last = t_now
-        m = int((t_now - self.t_last) * self.fs) if self.on else 0
-        if m <= 0:
-            if not self.on:
-                self.t_last = t_now
-            return None
-        t = self.t_last + np.arange(1, m + 1) / self.fs
-        self.t_last = t[-1]
-        x = 101325.0 + 0.3 * t / 60 + self.sigma0 * rng.standard_normal(m)
-        if self.ch == 2:
-            x += 4.0  # sensors differ by a few Pa
-        for ts, amp in doors[-3:]:
-            tau = t - ts - self.delay
-            on = tau > 0
-            x[on] += self.gain * amp * (1 - np.exp(-tau[on] / 0.05)) * np.exp(-tau[on] / 0.6)
-        if self.a > 0:  # sensor IIR
-            y = np.empty_like(x)
-            prev = x[0] if self.y is None else self.y
-            for i in range(m):
-                prev = self.a * prev + (1 - self.a) * x[i]
-                y[i] = prev
-            self.y = prev
-            x = y
-        T = 22.5 + 0.01 * np.sin(t / 30) + 0.002 * rng.standard_normal(m)
-        if self.humidity:
-            RH = 45.0 + 0.5 * np.sin(t / 45) + 0.02 * rng.standard_normal(m)
-            H = np.round(RH / self.H_lsb).astype(np.int64)
-        else:
-            H = np.full(m, -1, dtype=np.int64)
-        rows = np.column_stack(
-            [
-                np.arange(self.seq, self.seq + m),
-                (t * 1e6).astype(np.int64) & 0xFFFFFFFF,
-                np.round(x / self.p_lsb).astype(np.int64),
-                np.round(T / self.T_lsb).astype(np.int64),
-                H,
-            ]
-        )
-        self.seq += m
-        return rows
-
-
-class SimReader(_Reader):
-    """Emulates the firmware with up to two sensors (see _SimSensor for what is on the bus).
-
-    Honours sensor/osr/iir/rate: rate from the datasheet conversion times, white
-    noise from the datasheet tables (IIR off), the sensor's first-order IIR
-    applied on top, plus slow drift and door events every 4-8 s that both sensors see.
-    """
-
-    def __init__(self, init_commands: list[str], parent=None) -> None:
-        super().__init__(init_commands, parent)
-        self.sensors = {1: _SimSensor(1), 2: _SimSensor(2)}
-        self.streaming = False
-
-    def _info(self, ch: int) -> None:
-        other = self.sensors[3 - ch]
-        self.message.emit(self.sensors[ch].apply(other.addr if other.on else None))
-
-    def _command(self, cmd: str) -> None:
-        cmd = cmd.strip()
-        if cmd == "s":
-            self.streaming = True
-            for ch in (1, 2):
-                self.sensors[ch].seq = 0
-                self._info(ch)
-        elif cmd == "x":
-            self.streaming = False
-        elif cmd == "i":
-            self._info(1)
-            self._info(2)
-        elif cmd == "scan":
-            self.message.emit("#FOUND sim bmp581@0x47 bmp581@0x46 bmp280@0x76 bme280@0x77")
-        elif cmd.startswith("set"):
-            ch = 2 if cmd.startswith("set2") else 1
-            for k, v in parse_kv(cmd).items():
-                self.sensors[ch].cfg[{"clk": "clk_khz"}.get(k, k)] = v
-            self._info(ch)
-
-    def run(self) -> None:
-        rng = np.random.default_rng()
-        self._info(1)
-        self._info(2)
-        t0 = time.perf_counter()
-        next_door = 3.0
-        doors: list[tuple[float, float]] = []
-        while not self._stop:
-            while not self._cmds.empty():
-                self._command(self._cmds.get())
-            time.sleep(0.02)
-            t_now = time.perf_counter() - t0
-            while t_now > next_door:
-                doors.append((next_door, rng.choice([-1, 1]) * rng.uniform(2, 12)))
-                next_door += rng.uniform(4, 8)
-            for ch in (1, 2):
-                rows = self.sensors[ch].generate(t_now, doors, rng)
-                if rows is not None and self.streaming:
-                    self.batch.emit((ch, rows))
+    @property
+    def address(self) -> str:
+        """Of a board on WiFi, as it is now; "" on USB."""
+        return getattr(self.link, "address", "")
 
 
 # ------------------------------------------------------------------- small widgets
@@ -1317,10 +597,18 @@ class SettingsPanel(QtWidgets.QWidget):
         self.lbBoardId.setWordWrap(True)
         self.lbBoardId.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lbBoardId.setToolTip("Factory ID of the board. It belongs to the board, not to the sensor on it.")
+        self.lbFirmware = QtWidgets.QLabel("–")
+        self.lbFirmware.setToolTip("Version of the firmware on the board. It is also in the header of the recordings.")
+        self.lbClock = QtWidgets.QLabel("–")
+        self.lbClock.setToolTip("How far the computer's clock is ahead of the time axis, which counts with the board's crystal\n"
+                                "from the start on, and how fast that changes. Compared every minute and noted in the\n"
+                                "events file (firmware 1.1.0 or newer).")
         self.show_boards({}, "Connect a board to name it")
         f_dev = form()
         f_dev.addRow("Board name", self.leBoard)
         f_dev.addRow("Board ID", self.lbBoardId)
+        f_dev.addRow("Firmware", self.lbFirmware)
+        f_dev.addRow("PC clock", self.lbClock)
         f_dev.addRow("Sensor 1", self.lbApplied)
         self.lbApplied2Label = QtWidgets.QLabel("Sensor 2")
         f_dev.addRow(self.lbApplied2Label, self.lbApplied2)
@@ -1383,6 +671,10 @@ class SettingsPanel(QtWidgets.QWidget):
         lbFilt.setObjectName("note")
         lbFilt.setWordWrap(True)
         layout.addWidget(lbFilt)
+        layout.addWidget(rule())
+        layout.addWidget(section_title("Temperature correction"))
+        self.correction = CorrectionSettings()
+        layout.addWidget(self.correction)
         layout.addWidget(rule())
         layout.addWidget(section_title("Recording"))
         self.recording = RecordingSettings()
@@ -1552,6 +844,11 @@ class SettingsPanel(QtWidgets.QWidget):
         self.leBoard.setPlaceholderText(hint)
         self.lbBoardId.setText("\n".join(names) or "–")
 
+    def show_firmware(self, info: dict[str, str]) -> None:
+        """From the board's #INFO line or the header of a recording; {} while there is none."""
+        known = "–" if not info else "simulator" if info.get("board") == "sim" else "1.0.0 or older"
+        self.lbFirmware.setText(info.get("fw") or known)
+
     def get_filters(self) -> dict[str, float]:
         return {"lp_s": float(self.sbLowpass.value()), "hp_s": float(self.sbHighpass.value())}
 
@@ -1566,6 +863,7 @@ class SettingsPanel(QtWidgets.QWidget):
         self.lbOffset.setText("none" if offset == 0 else f"{offset:+.2f} Pa")
 
     def device_info(self, info: dict[str, str]) -> None:
+        self.show_firmware(info)
         if info.get("board"):
             self.set_board(info["board"])
         if info.get("ok") != "1":
@@ -1659,7 +957,7 @@ class MainWindow(QtWidgets.QMainWindow):
     """Implements the DataLoggerGuiProtocol expected by the vendored plot widgets."""
 
     _loaded = Signal(object)  # result of open_files' worker thread
-    _boards_found = Signal(object)  # boards on WiFi, from the search thread
+    _fitted = Signal(object)  # the same for _fit_correction
 
     class Signals(QtCore.QObject):
         started = Signal()
@@ -1668,7 +966,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def __init__(self, port: Optional[str] = None, simulate: bool = False) -> None:
         super().__init__()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.resize(1440, 860)
 
         self.signals = self.Signals()
@@ -1679,11 +977,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.p2_offset = float(QtCore.QSettings().value("p2_offset", 0.0) or 0.0)  # subtracted from p - p2
         self.current_units: dict[str, str] = dict(UNITS)
         self.plots: list[PlotGroupWidget] = []
-        self.reader: Optional[_Reader] = None
+        self.reader: Optional[Reader] = None
         self.info: dict[str, str] = {}
         self.info2: dict[str, str] = {"sensor": "off"}
-        self.lsb = {1: (1.0, 1.0, 0.0), 2: (1.0, 1.0, 0.0)}  # p, T, H per sensor
         self.board = ("", "")  # ID and name of the board connected now or last
+        self.corrections = {1: correction.NONE, 2: correction.NONE}  # of the board's sensors (correction.py)
+        self.clock: list[tuple[float, float, float]] = []  # the board's clock against the PC's (clocksync.py)
+        self._clock_run = 0  # the entries from here on belong to the current run of samples
         self.boards: dict[str, str] = {}  # boards the samples in memory come from, ID -> name
         self._clear_on_next_info = False
         self._pending_infos = 0
@@ -1701,7 +1001,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._filt_done = {1: 0, 2: 0}  # samples with p_lp / p_hp filled in
         self.filters = dict(DEFAULT_FILTERS)
         # Crash-safe recording (see recording.py), about once a second
-        self.recorder = AutoSaver(self)
+        self.recorder = AutoSaver()
         self._rec_timer = QtCore.QTimer(self)
         self._rec_timer.setInterval(1000)
         self._rec_timer.timeout.connect(self._record)
@@ -1712,12 +1012,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self._detect_timer.setInterval(250)
         self._detect_timer.timeout.connect(self._detect)
         self._loaded.connect(self._show_loaded)
-        self._boards_found.connect(self._show_boards_found)
+        self._fitted.connect(self._show_fit)
+        # Boards on WiFi: the search thread only knows this queue, never the window, which may be
+        # gone before the search ends (a signal to a deleted window crashes some versions of Qt).
+        self._boards_found: queue.SimpleQueue[list] = queue.SimpleQueue()
+        self._searches = 0  # running
+        self._search_timer = QtCore.QTimer(self)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._search_progress)
         # Alarms (see alarms.py)
         self.alarm_monitor = AlarmMonitor()
         self._last_batch: dict[int, float] = {}
         self._connected_at = 0.0
         self._link_lost: Optional[str] = None  # port whose connection failed while streaming
+        self._times_moved = False
         self._pulse_alarm: tuple[float, str] = (0.0, "")  # until (monotonic), text
         self._alarm_timer = QtCore.QTimer(self)
         self._alarm_timer.setInterval(500)
@@ -1865,6 +1173,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for plot in self.plots:
                 plot.updateKeys()
             self.analysis.refresh_keys()
+            self.settings.correction.show_sensor2(self.has_sensor2())
 
     def get_series(self, key: str, seconds: float) -> tuple[np.ndarray, np.ndarray]:
         """Times and values of `key` over the last `seconds` (0: all), for the analysis."""
@@ -1981,6 +1290,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.recording.set_config(dict(QtCore.QSettings().value("recording") or {}))
         self.recorder.configure(self.settings.recording.get_config())
         self.settings.recording.changed.connect(self._recording_changed)
+        self.settings.correction.changed.connect(self._correction_changed)
+        self.settings.correction.fitRequested.connect(self._fit_correction)
         self.leco.status.connect(self.settings.leco.show_status)
         self.settings.leco.changed.connect(self._leco_changed)
         self.settings.leco.set_config(dict(QtCore.QSettings().value("leco") or {}))
@@ -2147,7 +1458,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cbPort.addItem(SIM_PORT)
         if current:
             self.cbPort.setCurrentText(current)
-        threading.Thread(target=self._search_boards, daemon=True).start()
+        self._searches += 1
+        self._search_timer.start()
+        threading.Thread(target=self._search_boards, args=(self._boards_found,), daemon=True).start()
 
     def _add_wifi_port(self, address: str, name: str, board: str, at: Optional[int] = None) -> None:
         what = f"{BOARDS.get(board, (board, 0))[0]} on WiFi"
@@ -2155,14 +1468,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cbPort.insertItem(i, address, address)
         self.cbPort.setItemData(i, f"{name}: {what}" if name else what, QtCore.Qt.ItemDataRole.ToolTipRole)
 
-    def _search_boards(self) -> None:
+    @staticmethod
+    def _search_boards(found: queue.SimpleQueue) -> None:
         """Worker thread: boards that answer on the network."""
+        answers = []
         try:
-            self._boards_found.emit(wifi.discover())
-        except Exception as exc:  # no network, or the window is gone
+            answers = wifi.discover()
+        except Exception as exc:  # no network
             log.info("Search for boards on WiFi: %s", exc)
+        found.put(answers)
 
-    @Slot(object)
+    @Slot()
+    def _search_progress(self) -> None:
+        while not self._boards_found.empty():
+            self._searches -= 1
+            self._show_boards_found(self._boards_found.get())
+        if not self._searches:
+            self._search_timer.stop()
+
     def _show_boards_found(self, found: list) -> None:
         names, before = boards.names(), wifi.known()
         current = self.cbPort.currentText()
@@ -2304,6 +1627,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.timebase = TimeBase(max(ends), self.timebase.midnight)
         else:
             self.timebase = TimeBase()
+        self._clock_run = len(self.clock)
         self._last_seq: dict[int, int] = {}
         self.gaps = {1: 0, 2: 0}  # lines lost on USB or WiFi
         self.dropouts = {1: Dropouts(), 2: Dropouts()}  # samples the board never took
@@ -2335,13 +1659,15 @@ class MainWindow(QtWidgets.QMainWindow):
             config = self._config_commands(s)
             init = config + ["scan", "s"]
             if port == SIM_PORT:
-                self.reader = SimReader(init, self)
+                link: Link = SimLink(init)
             elif on_wifi:
-                self.reader = WifiReader(port, config, init, self.board[0], self)
-                self.reader.linked.connect(self._on_link)
-                self.reader.signal_strength.connect(self.settings.wifi.signal)
+                link = WifiLink(port, config, init, self.board[0])
             else:
-                self.reader = SerialReader(port, init, self)
+                link = SerialLink(port, init)
+            self.reader = Reader(link, self)
+            self.reader.linked.connect(self._on_link)
+            self.reader.signal_strength.connect(self.settings.wifi.signal)
+            self.reader.clock.connect(self._on_clock)
             self.reader.batch.connect(self._on_batch)
             self.reader.message.connect(self._on_message)
             self.reader.failed.connect(self._on_failed)
@@ -2349,6 +1675,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.reader.start()
             self.cbPort.setEnabled(False)
             self.lbStatus.setText(f"Connecting to {port}")
+            self.settings.show_firmware({})  # comes with #INFO
             self._update_connect_button()
             self.signals.started.emit()
         else:
@@ -2367,6 +1694,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.settings.show_boards({board_id: self.board[1]}, "Not named", editable=True)
         else:
             self.settings.show_boards({}, "This port has no board ID")
+        # samples of another board that are still in memory keep the correction they have
+        self._set_corrections(correction_settings.load(board_id), from_now_on=True)
 
     @Slot(str)
     def _name_board(self, name: str) -> None:
@@ -2430,10 +1759,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self._link_lost = self.cbPort.currentText()
 
     @staticmethod
-    def _lsb(info: dict[str, str]) -> tuple[float, float, float]:
-        return float(info.get("p_lsb", 1.0)), float(info.get("T_lsb", 1.0)), float(info.get("H_lsb", 0.0) or 0.0)
-
-    @staticmethod
     def _where(info: dict[str, str]) -> str:
         bus = info.get("bus", "").upper().replace("I2C", "I²C")
         at = info.get("addr") or (f"CS {info['cs']}" if "cs" in info else "")
@@ -2460,7 +1785,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if self._pending_infos > 0:
                 return
         if self._clear_on_next_info and self._changed_since_apply:
-            self.clear_data()
+            if self._save_rest(1.0):
+                self.statusBar().showMessage("Not cleared: auto-save failed, and the samples so far are only in memory.", 8000)
+            else:
+                self._clear()
         self._clear_on_next_info = False
         self._changed_since_apply = False
 
@@ -2475,7 +1803,6 @@ class MainWindow(QtWidgets.QMainWindow):
             had = self.has_sensor2()
             self.info2 = info
             self._refresh_keys(had)
-            self.lsb[2] = self._lsb(info)
             on = info.get("ok") == "1"
             for key in ("p2", "d12"):
                 self.readout.want(key, on)
@@ -2487,8 +1814,7 @@ class MainWindow(QtWidgets.QMainWindow):
             info = parse_kv(line)
             changed = any(self.info.get(k) != v for k, v in info.items())
             self.info = info
-            self.lsb[1] = self._lsb(info)
-            humidity = info.get("ok") == "1" and self.lsb[1][2] > 0 and int(info.get("osr_h", 0) or 0) > 0
+            humidity = info.get("ok") == "1" and lsb(info)[2] > 0 and int(info.get("osr_h", 0) or 0) > 0
             self.readout.want("RH", humidity)
             self.settings.device_info(info)
             self._update_leco_variables()
@@ -2503,7 +1829,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._send("wifi")
         elif line.startswith("#HELLO"):  # WiFi: which board this is
             kv = parse_kv(line)
-            address = self.reader.address if isinstance(self.reader, WifiReader) else ""
+            address = self.reader.address if self.reader is not None else ""
             wifi.remember(kv.get("id", ""), address, kv.get("board", ""))
             if address and address != self.cbPort.currentText():  # it has moved
                 self.cbPort.setCurrentText(address)
@@ -2513,6 +1839,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif line.startswith("#RESTART"):  # the board was switched off meanwhile: new run
             self._record()
             self.timebase.new_run()
+            self._clock_run = len(self.clock)
             self._last_seq.clear()
         elif line.startswith(("#WIFI", "#NET")):
             kv = self.settings.wifi.received(line) or {}
@@ -2538,33 +1865,93 @@ class MainWindow(QtWidgets.QMainWindow):
         last = self._last_seq.get(ch)
         if last is not None and seq[0] < last:
             self.timebase.new_run()
+            self._clock_run = len(self.clock)
             self._last_seq.clear()
             last = None
 
-        t, d_us, first = self.timebase.unwrap(ch, rows[:, 1])
-        dt_ms = d_us.astype(np.float64) / 1e3
-        if first:
-            dt_ms[0] = np.nan
-
+        cols = to_columns(rows, self.info if ch == 1 else self.info2, *self.timebase.unwrap(ch, rows[:, 1]))
         dseq = np.diff(seq, prepend=seq[0] - 1 if last is None else last)
         self.gaps[ch] += int(np.sum(np.clip(dseq - 1, 0, None)))
         self._last_seq[ch] = int(seq[-1])
 
-        p_lsb, T_lsb, H_lsb = self.lsb[ch]
-        cols = {
-            "t": t,
-            "p": rows[:, 2] * p_lsb,
-            "T": rows[:, 3] * T_lsb,
-            "RH": np.where(rows[:, 4] >= 0, rows[:, 4] * H_lsb, np.nan) if H_lsb > 0 else np.full(len(rows), np.nan),
-            "dt": dt_ms,
-            "seq": seq,
-        }
         had = self.has_sensor2()
         (self.store if ch == 1 else self.store2).extend(cols)
         if ch == 2:
             self._refresh_keys(had)
         self._update_diff()
         self._update_filters(ch)
+
+    @Slot(object)
+    def _on_clock(self, reading: clocksync.ClockReading) -> None:
+        """The board's clock was compared with this computer's: note it in the events file."""
+        t, midnight = self.timebase.time_of(reading.raw), self.timebase.midnight
+        if t is None or midnight is None:
+            return
+        self.clock.append((t, reading.pc - midnight - t, reading.error))
+        self.recorder.add_events([clocksync.event(*self.clock[-1])], midnight)
+        self.settings.lbClock.setText(clocksync.summary(self.clock[self._clock_run:]))
+
+    # ---- temperature correction ------------------------------------------------------
+
+    def _set_corrections(self, values: dict[int, correction.Correction], from_now_on: bool = False) -> None:
+        self.recorder.notes = {ch: c.header_lines() for ch, c in values.items()}
+        self.settings.correction.set_values(values)
+        changed = [ch for ch in (1, 2) if values[ch] != self.corrections[ch]]
+        self.corrections = dict(values)
+        for ch in changed:
+            st = self.store if ch == 1 else self.store2
+            if self._filt_done[ch] > 0 and not from_now_on:
+                st.put("p_tc", 0, values[ch].apply(st.get("p", 0, self._filt_done[ch]), st.get("T", 0, self._filt_done[ch])))
+
+    @Slot(int, object)
+    def _correction_changed(self, ch: int, c: correction.Correction) -> None:
+        """Edited in the settings panel."""
+        board_id = self.board[0] or (next(iter(self.boards)) if len(self.boards) == 1 else "")
+        correction_settings.save(board_id, ch, c)
+        self._record()  # rows so far go to the file with the old correction in its header
+        self._set_corrections({**self.corrections, ch: c})
+
+    @Slot(int, str)
+    def _fit_correction(self, ch: int, to: str) -> None:
+        """Find the correction of a sensor by comparison with another one (correction.py)."""
+        st, other = (self.store, self.store2) if ch == 1 else (self.store2, self.store)
+        midnight = self.timebase.midnight or 0.0
+        mine = [st.get("t") + midnight, st.get("p").copy(), st.get("T").astype(np.float64)]
+        if to == "sensor":
+            name, paths = f"sensor {3 - ch}", []
+            ref = [other.get("t") + midnight, self.corrections[3 - ch].apply(other.get("p").copy(), other.get("T"))]
+        else:
+            folder = QtCore.QSettings().value("open_folder", "", str) or self.recorder.folder
+            paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+                self, "Recording of a sensor that stood beside this one at the same time", folder, FILE_FILTER)
+            if not paths:
+                return
+            name, ref = "", []
+        self.settings.correction.note("Comparing …")
+
+        def work() -> None:
+            try:
+                n, r = name, ref
+                if paths:
+                    rec = read_records(paths)
+                    if rec["cols1"] is None:
+                        raise ValueError("there is no sensor 1 data in these files")
+                    c = rec["corrections"][1] or correction.NONE
+                    r = [rec["cols1"]["t"] + rec["midnight"], c.apply(rec["cols1"]["p"], rec["cols1"]["T"])]
+                    n = boards.label(rec["boards"].values()) or os.path.basename(paths[0])
+                self._fitted.emit((ch, n, correction.fit(*mine, *r)))
+            except Exception as exc:  # shown in the settings panel
+                self._fitted.emit(exc)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot(object)
+    def _show_fit(self, result: Any) -> None:
+        self.settings.correction.set_values(self.corrections)
+        if isinstance(result, Exception):
+            self.settings.correction.note(f"No result: {result}.", ok=False)
+        else:
+            self.settings.correction.offer(*result)
 
     def _update_filters(self, ch: int) -> None:
         """Fill p_lp and p_hp for the new samples of one sensor."""
@@ -2587,6 +1974,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ref = self._cs_ref[ch]
         st.put("p_lp", a, window_means(t, p, cs, ref, self.filters["lp_s"], a))
         st.put("p_hp", a, p[a:] - window_means(t, p, cs, ref, self.filters["hp_s"], a))
+        st.put("p_tc", a, self.corrections[ch].apply(p[a:], st.get("T", a)))
 
     @Slot()
     def _filters_changed(self) -> None:
@@ -2718,16 +2106,18 @@ class MainWindow(QtWidgets.QMainWindow):
     @Slot(dict)
     def _recording_changed(self, cfg: dict) -> None:
         QtCore.QSettings().setValue("recording", cfg)
+        self._record()  # rows so far
         if cfg["enabled"] and not self.recorder.enabled:
-            # Start with what comes from now on: what is in memory may be partly saved already.
-            self.recorder.reset(self.store.n, self.store2.n)
+            # Start with what comes from now on: what came while saving was off stays out of the files.
+            self.recorder.skip(self.store.n, self.store2.n)
         self.recorder.configure(cfg)
         self._record()
+        self._update_leco_variables()
 
     @Slot()
-    def _record(self) -> None:
-        """Hand the new rows to the file writer; apply the memory limit."""
-        self.recorder.write({1: self.store, 2: self.store2}, {1: self.info, 2: self.info2}, self.timebase.midnight)
+    def _record(self, now: bool = False) -> None:
+        """Hand the new rows to the file writer; apply the memory limit. `now`: after an error, try again at once."""
+        self.recorder.write({1: self.store, 2: self.store2}, {1: self.info, 2: self.info2}, self.timebase.midnight, now)
         text, ok = self.recorder.status()
         self.settings.recording.show_status(text, ok)
         if not self.recorder.enabled:
@@ -2742,6 +2132,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbRec.setToolTip(text)
         self._trim_memory()
 
+    def _save_rest(self, seconds: float, patient: bool = False) -> int:
+        """Hand over everything and wait until it is on disk, but at most this long without progress.
+        Returns how many samples and events are still missing (0 with auto-save off). Compressing a big file
+        keeps the writer busy for a while: `patient` waits for that, else the rest counts as good as written."""
+        self._record(now=True)
+        left = sum(self.recorder.missing())
+        end = time.monotonic() + seconds
+        while left and time.monotonic() < end:
+            self.recorder.flush(0.2)
+            if self.recorder.stuck:
+                break
+            self._record()
+            before, left = left, sum(self.recorder.missing())
+            if left < before or (patient and self.recorder.compressing):
+                end = time.monotonic() + seconds
+        return 0 if self.recorder.compressing and not self.recorder.error else left
+
     def _trim_memory(self) -> None:
         """Drop samples older than the 'In memory' limit; only what is on disk already."""
         keep_h = float(self.recorder.cfg.get("keep_h", 0) or 0)
@@ -2749,8 +2156,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.recorder.enabled or keep_h <= 0 or self.store.n == 0 or self.reader is None:
             return
         t_cut = float(self.store.get("t", -1)[0]) - keep_h * 3600
-        k1 = min(self.store.index_at(t_cut), self.recorder.written[1])
-        k2 = min(self.store2.index_at(t_cut), self.recorder.written[2]) if self.store2.n else 0
+        k1 = min(self.store.index_at(t_cut), self.recorder.synced[1])
+        k2 = min(self.store2.index_at(t_cut), self.recorder.synced[2]) if self.store2.n else 0
         if max(k1, k2) < max(50_000, self.store.n // 50):  # in steps, not every second
             return
         self.store.drop_front(k1)
@@ -2779,7 +2186,10 @@ class MainWindow(QtWidgets.QMainWindow):
         cfg = self.settings.alarms.get_config()
         live = self.reader is not None
         now = time.monotonic()
-        cond: dict[str, Optional[str]] = {"pressure": None, "stopped1": None, "stopped2": None, "link": None, "pulse": None}
+        cond: dict[str, Optional[str]] = {"pressure": None, "stopped1": None, "stopped2": None, "link": None, "pulse": None,
+                                          "saving": None}
+        if live and self.recorder.error:
+            cond["saving"] = f"Auto-save failed: {self.recorder.error}"
         if cfg["pressure"] and live and self.store.n:
             m = float(np.mean(self.store.get("p", self.store.start_of_last(1.0))))
             limit = lambda v: f"{v:,.0f}".replace(",", " ")  # noqa: E731
@@ -2901,7 +2311,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _alarms_enabled(self) -> bool:
         cfg = self.settings.alarms.get_config()
-        return bool(cfg["pressure"] or cfg["stopped"] or cfg["pulse"])
+        return bool(cfg["pressure"] or cfg["stopped"] or cfg["pulse"] or self.recorder.enabled)
 
     @Slot()
     def _publish(self) -> None:
@@ -2947,6 +2357,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @Slot()
     def clear_data(self) -> None:
+        if self._save_rest(1.0) and QtWidgets.QMessageBox.question(
+            self, "Clear", f"{self._unsaved_text()}\n\nClear the data anyway?"
+        ) != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        self._clear()
+
+    def _unsaved_text(self) -> str:
+        samples, events = self.recorder.missing()
+        what = [f"{samples:,} samples".replace(",", " ")] * (samples > 0)
+        what += [f"{events} event{'s' * (events > 1)}"] * (events > 0)
+        why = f"Auto-save failed: {self.recorder.error}." if self.recorder.error else "Auto-save is still busy."
+        return f"{' and '.join(what)} {'is' if samples + events == 1 else 'are'} not on disk yet. {why}"
+
+    def _clear(self) -> None:
         self._record()  # what is not on disk yet
         self.recorder.reset()
         self.detector.reset()
@@ -2954,8 +2378,11 @@ class MainWindow(QtWidgets.QMainWindow):
         had = self.has_sensor2()
         self.store.clear()
         self.store2.clear()
+        self._times_moved = False  # opened with the times moved to the PC clock
         self.boards = {self.board[0]: self.board[1]} if self.reader is not None and self.board[0] else {}
         self._filt_done = {1: 0, 2: 0}
+        self.clock = []
+        self.settings.lbClock.setText("–")
         self._refresh_keys(had)
         self._reset_stream_state()
         for plot in self.plots:
@@ -2981,11 +2408,13 @@ class MainWindow(QtWidgets.QMainWindow):
         two = self.store2.n > 0
         midnight = self.timebase.midnight or utc_midnight(time.time())
         day = _dt.datetime.fromtimestamp(midnight, _dt.timezone.utc).strftime("%Y-%m-%d")
-        time_line = f"t_s = seconds since midnight UTC of {day}\n"
+        time_line = f"viewer={APP_VERSION}\nt_s = seconds since midnight UTC of {day}\n"
         cols = "t_s,p_Pa,T_degC,RH_pct,dt_ms,seq"
         header = f"saved {stamp}\n" + " ".join(f"{k}={v}" for k, v in self.info.items()) + "\n"
         board_lines = "".join(f"{line}\n" for line in boards.header_lines(self.boards))
-        header += board_lines
+        if self._times_moved:
+            board_lines += "times moved to the PC clock\n"
+        header += board_lines + "".join(f"{line}\n" for line in self.corrections[1].header_lines())
         # The columns as they are now (views; recording goes on meanwhile and is not included).
         jobs = []
         if two:
@@ -2996,22 +2425,25 @@ class MainWindow(QtWidgets.QMainWindow):
             # Sensor 2 keeps its own sample times (same time axis as sensor 1).
             path2 = path[:-4] + "_sensor2.csv" if path.lower().endswith(".csv") else path + "_sensor2.csv"
             header2 = f"saved {stamp}\n" + " ".join(f"{k}={v}" for k, v in self.info2.items()) + "\n" + board_lines
+            header2 += "".join(f"{line}\n" for line in self.corrections[2].header_lines())
             jobs.append((path2, header2 + time_line + cols, [self.store2.get(k) for k in RAW_KEYS], fmt))
         else:
             jobs.append((path, header + time_line + cols, [self.store.get(k) for k in RAW_KEYS], fmt))
         msg = f"Saved {self.store.n:,} samples to {path}"
         if two:
             msg += f" and {self.store2.n:,} of sensor 2 to {path2}"
-        if self.eventLog.events:
+        events = self.eventLog.events + [clocksync.event(*c) for c in self.clock]
+        if events:
             stem = path[:-4] if path.lower().endswith(".csv") else path
             try:
-                write_events(stem + "_events.csv", sorted(self.eventLog.events, key=lambda e: e["t"]), midnight)
-                msg += f", {len(self.eventLog.events)} events to {os.path.basename(stem)}_events.csv"
+                write_events(stem + "_events.csv", sorted(events, key=lambda e: e["t"]), midnight)
+                msg += f", {len(events)} entries to {os.path.basename(stem)}_events.csv"
             except OSError as exc:
                 msg += f" (events file failed: {exc})"
         self._save_total = sum(len(c[0]) for _, _, c, _ in jobs)
         self._save_done = 0
         self._save_result: Optional[str] = None
+        self._save_ok = False
         self._save_msg = msg
         # Writing millions of lines takes a while (about 1.5 s per million): do it in the background.
         self._saver = threading.Thread(target=self._write_csvs, args=(jobs,), daemon=True)
@@ -3026,6 +2458,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.reader is not None:
             self.statusBar().showMessage("Disconnect first: opening a recording replaces the data in the viewer.", 5000)
             return
+        self._save_rest(1.0)
         unsaved = self.store.n - (self.recorder.written[1] if self.recorder.enabled else 0)
         if unsaved > 0 and QtWidgets.QMessageBox.question(
             self, "Open recording",
@@ -3034,7 +2467,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         folder = QtCore.QSettings().value("open_folder", "", str) or self.recorder.folder
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Open recordings", folder, "Recordings (*.csv *.csv.gz);;All files (*)"
+            self, "Open recordings", folder, FILE_FILTER
         )
         if not paths:
             return
@@ -3063,7 +2496,12 @@ class MainWindow(QtWidgets.QMainWindow):
             msg = f"Opening failed: {rec}" if isinstance(rec, Exception) else "No sensor 1 data in these files."
             self.lbStatus.setText(msg)
             return
-        self.clear_data()
+        self._clear()
+        events = self._loaded_events(rec["events"])
+        if rec["clock"] and self.recorder.cfg["pc_clock"]:
+            moved = self._to_pc_clock(rec, events)
+        else:
+            moved, self.clock = "", list(rec["clock"])
         had = self.has_sensor2()
         self.store.extend(rec["cols1"])
         if rec["cols2"] is not None:
@@ -3074,6 +2512,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.boards = {i: n or known.get(i, "") for i, n in rec["boards"].items()}
         self.board = self.recorder.board = ("", "")  # none connected
         self.settings.show_boards(self.boards, "Not named" if self.boards else "Not in the recording")
+        self.settings.show_firmware(self.info)
+        saved = correction_settings.load(next(iter(self.boards))) if len(self.boards) == 1 else {}
+        self._set_corrections({ch: saved[ch] if ch in saved and saved[ch].active else rec["corrections"][ch] or correction.NONE
+                               for ch in (1, 2)})
         ends = [float(st.get("t", -1)[0]) for st in (self.store, self.store2) if st.n]
         self.timebase = TimeBase(max(ends), rec["midnight"])  # a later connect continues after it
         self._reset_stream_state()
@@ -3087,14 +2529,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pub_done = {1: self.store.n, 2: self.store2.n, "d": self._diff_done}
         self._update_filters(1)
         self._update_filters(2)
+        starts = self.store.get("t")[np.isnan(self.store.get("dt"))]
+        self._clock_run = sum(c[0] < starts[-1] - 1 for c in self.clock) if len(starts) else 0
+        self.settings.lbClock.setText(clocksync.summary(self.clock[self._clock_run:]))
         self.detector.reset()  # works through the record in steps (pulses appear over a few seconds)
-        for path in rec["events"]:  # notes and alarms come from the file; pulses are detected again
-            try:
-                for e in read_events(path):
-                    if e.get("kind") in ("note", "alarm"):
-                        self.add_event(e, save=False)
-            except (OSError, ValueError, KeyError) as exc:
-                log.warning("Events file %s: %s", path, exc)
+        for e in events:  # notes and alarms come from the file; pulses are detected again
+            self.add_event(e, save=False)
         self._refresh_keys(had)
         for plot in self.plots:
             plot.updateKeys()
@@ -3109,8 +2549,32 @@ class MainWindow(QtWidgets.QMainWindow):
         where = boards.label(self.boards.values())
         self.lbStatus.setText(
             f"Showing {self.store.n:,} samples ({dur}) from {nf} file{'s' * (nf > 1)}".replace(",", " ")
-            + (f" · {where}" if where else "")
+            + (f" · {where}" if where else "") + moved
         )
+
+    @staticmethod
+    def _loaded_events(files: list[tuple[str, float]]) -> list[dict]:
+        """Notes and alarms from events files, given as (path, seconds to add to their times)."""
+        events = []
+        for path, shift in files:
+            try:
+                events += [{**e, "t": e["t"] + shift} for e in read_events(path) if e.get("kind") in ("note", "alarm")]
+            except (OSError, ValueError, KeyError) as exc:
+                log.warning("Events file %s: %s", path, exc)
+        return events
+
+    def _to_pc_clock(self, rec: dict[str, Any], events: list[dict]) -> str:
+        """Moves the times of an opened recording to the computer's clock (clocksync.py)."""
+        before = rec["cols1"]["t"]
+        for cols in (rec["cols1"], rec["cols2"]):
+            if cols is not None:  # a run of samples starts with dt = NaN
+                cols["t"] = clocksync.corrected(cols["t"], np.flatnonzero(np.isnan(cols["dt"])), rec["clock"])
+        after = rec["cols1"]["t"]
+        for e in events:
+            e["t"] += float(np.interp(e["t"], before, after - before))
+        self._times_moved = True
+        most = float(np.max(np.abs(after - before)))
+        return f" · times moved by up to {most * 1e3:.0f} ms to the PC clock"
 
     def _write_csvs(self, jobs: list) -> None:
         """Worker thread: write the CSV files in chunks (no big temporary copy)."""
@@ -3123,8 +2587,27 @@ class MainWindow(QtWidgets.QMainWindow):
                         np.savetxt(f, np.column_stack([c[a : a + 100_000] for c in columns]), delimiter=",", fmt=fmt)
                         self._save_done += min(100_000, n - a)
             self._save_result = self._save_msg
+            self._save_ok = True
         except Exception as exc:  # reported by _save_progress
             self._save_result = f"Saving failed: {exc}"
+
+    def _finish_saving(self) -> None:
+        if self._saver is not None and self._saver.is_alive():
+            self.statusBar().showMessage("Finishing the CSV file…")
+            QtWidgets.QApplication.processEvents()
+            self._saver.join()  # a half-written file would be worse than waiting
+
+    def _ask_unsaved(self) -> str:
+        """"save", "close" or "stay"."""
+        box = QtWidgets.QMessageBox(
+            QtWidgets.QMessageBox.Icon.Warning, "Not everything is saved",
+            f"{self._unsaved_text()}\n\nSave CSV writes everything that is in memory to a file of your choice.", parent=self)
+        save = box.addButton("Save CSV…", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        close = box.addButton("Close anyway", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(save)
+        box.exec()
+        return {save: "save", close: "close"}.get(box.clickedButton(), "stay")
 
     @Slot()
     def _save_progress(self) -> None:
@@ -3138,15 +2621,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._stop_reader()
-        if self._saver is not None and self._saver.is_alive():
-            self.statusBar().showMessage("Finishing the CSV file…")
-            QtWidgets.QApplication.processEvents()
-            self._saver.join()  # a half-written file would be worse than waiting
-        self._rec_timer.stop()
+        self._finish_saving()
         QtWidgets.QApplication.processEvents()  # the reader's last batch is still in the queue
-        self._record()
         self.statusBar().showMessage("Closing the recording files…")
         QtWidgets.QApplication.processEvents()
+        # After an error the samples are still in memory: the last chance to keep them.
+        while self._save_rest(5.0, patient=True):
+            answer = self._ask_unsaved()
+            if answer == "save":
+                self._save_ok = False
+                self.save_data()
+                self._finish_saving()
+                if self._save_ok:
+                    break
+            elif answer == "close":
+                break
+            else:
+                self.statusBar().showMessage("Not closed. Auto-save keeps trying.", 6000)
+                event.ignore()
+                return
+        self._rec_timer.stop()
         self.recorder.close()
         self._store_plots()
         QtCore.QSettings().setValue("sensor_settings", self.settings.get_settings())
@@ -3175,6 +2669,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--port", help="serial port or network address to connect to on start")
     parser.add_argument("--simulate", action="store_true", help="use emulated sensors")
     parser.add_argument("--theme", choices=("dark", "light"), help="override the saved theme")
+    parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     args = parser.parse_args(argv)
 
     if sys.platform == "win32":

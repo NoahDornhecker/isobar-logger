@@ -57,7 +57,7 @@ class Sensor {
     if (!configure(cfg, err, errlen)) return false;
     period_us_ = cfg.rate > 0 ? (uint32_t)(1e6f / cfg.rate + 0.5f) : 0;
     busy_ = false;
-    tNext_ = micros();
+    tNext_ = tTrig_ = tNotYet_ = micros();
     ok_ = true;
     return true;
   }
@@ -66,6 +66,7 @@ class Sensor {
   bool poll(Sample &s) {
     if (!ok_) return false;
     if (period_us_ == 0 && hasFreeRun()) {
+      if (quietUs()) return false;  // not due yet: leave the bus alone
       const uint32_t asked = micros();
       if (!pollFreeRun(s)) {
         tNotYet_ = asked;
@@ -132,8 +133,9 @@ class Sensor {
     // it takes up to 0.25 ms. If that ends later than the sensor is ready, each round slips a little
     // and every now and then a sample is overwritten unread, without a visible gap.
     if (period_us_ == 0 && hasFreeRun()) {
-      const int32_t left = (int32_t)(780.0f * convTimeMs()) - (int32_t)(now - tTrig_);
-      return left > 0 ? (uint32_t)left : 0;
+      // Unsigned: the last sample can be long ago, if a PC that does not read has held up the loop.
+      const uint32_t el = now - tTrig_, quiet = (uint32_t)(780.0f * convTimeMs());
+      return el < quiet ? quiet - el : 0;
     }
     if (busy_) {
       const uint32_t el = now - tTrig_;

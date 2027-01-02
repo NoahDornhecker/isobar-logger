@@ -1,0 +1,7 @@
+# for recorder.py, the recorder without a window (Python 3.11 or newer)
+numpy
+pyserial>=3.5
+# optional, for --mqtt:
+# paho-mqtt>=2
+# optional, for --finished parquet:
+# pyarrow

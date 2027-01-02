@@ -35,9 +35,9 @@ Download the `.apk` file from the [releases](https://github.com/NoahDornhecker/i
 | LECO host `localhost` | Has to be entered |
 | `--port`, `--simulate` | `adb shell am start -n isobarlogger.viewer/.MainActivity --es port 192.168.1.20` or `--ez simulate true` |
 
-Added for the phone: it records with the screen off (a notification shows pressure and rate), alarms arrive as notifications while the app is not visible, and an unplugged board or a lost connection keeps its message in the status line.
+Added for the phone: it records with the screen off (a notification shows pressure and rate), alarms arrive as notifications while the app is not visible (also when automatic saving fails, for example because the storage is full; the samples then stay in the app and are saved later), and an unplugged board or a lost connection keeps its message in the status line.
 
-Files are the same in both directions: the desktop viewer opens the app's CSV files and the other way round.
+Files are the same in both directions: the desktop viewer opens the app's CSV files and the other way round. Only the desktop viewer has Parquet files, the clock comparison and the temperature correction: the app cannot open Parquet, and it ignores the other two when it opens a file that has them.
 
 ## Code
 
@@ -64,11 +64,11 @@ The firmware is built with Arduino core 3.3.13 (platform `55.03.313`). With this
 
 Since version 1.1 `UsbLink.kt` reads boards with Espressif's vendor ID in turns: it collects everything, then leaves the board alone for 10 ms. The Teensy and the Pico are read as before.
 
-Core 3.3.12 (platform `55.03.312`) does not have this interrupt. Building the firmware with it would remove the cause for every host.
+Core 3.3.12 (platform `55.03.312`) does not have this interrupt, but going back to it is not a way out: there `Serial` stays true after the computer has closed the port, for as long as the cable is plugged in. The firmware keeps WiFi off while USB is in use (`usbInUse()` in `firmware/src/net.h`) and relies on it turning false. After a crash of the viewer, WiFi would stay off until the board is unplugged. (Read in the source of 3.3.12, not tried on a board.)
 
 ## Tests
 
-`tools/test_desktop.sh <gui folder>` runs the USB driver against simulated boards (among them a XIAO whose processor is slowed down by a host that asks all the time), compares the engine with the Python modules on the same data (samples, filters, dropouts, pulses, noise density, Allan deviation), records from an emulated board over WiFi and USB with interruptions and compares the files with what the board sampled, publishes through a real pyleco Coordinator and proxy server, and opens a file of 10 million samples.
+`tools/test_desktop.sh <gui folder>` runs the USB driver against simulated boards (among them a XIAO whose processor is slowed down by a host that asks all the time), compares the engine with the Python modules on the same data (samples, filters, dropouts, pulses, noise density, Allan deviation), records from an emulated board over WiFi and USB with interruptions and compares the files with what the board sampled, publishes through a real pyleco Coordinator and proxy server, saves to a storage that fails at random and to a folder that is missing for a while, and opens a file of 10 million samples.
 
 ## Licence
 

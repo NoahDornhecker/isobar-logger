@@ -414,8 +414,9 @@ class Engine(private val platform: Platform) : ReaderListener {
             return
         }
         prefs.put("recording", cfg)
-        // Start with what comes from now on: what is in memory may be partly saved already.
-        if (cfg.bool("enabled", true) && !recorder.enabled) recorder.reset(st.n, st2.n)
+        record()  // rows so far
+        // Start with what comes from now on: what came while saving was off stays out of the files.
+        if (cfg.bool("enabled", true) && !recorder.enabled) recorder.skip(st.n, st2.n)
         recorder.configure(cfg)
         record()
         changed()
@@ -493,7 +494,9 @@ class Engine(private val platform: Platform) : ReaderListener {
     private fun infoReceived(change: Boolean) {
         changedSinceApply = changedSinceApply or change
         if (pendingInfos > 0 && --pendingInfos > 0) return
-        if (clearOnNextInfo && changedSinceApply) clearData()  // one recording holds a single configuration
+        if (clearOnNextInfo && changedSinceApply) {  // one recording holds a single configuration
+            if (saveRest() > 0) toast("Not cleared: auto-save failed, and the samples so far are only in memory.") else clearData()
+        }
         clearOnNextInfo = false
         changedSinceApply = false
     }
@@ -610,7 +613,8 @@ class Engine(private val platform: Platform) : ReaderListener {
         val k = Math.max(CHUNK, st.n / 10)
         val t = st.get(C_T, Math.min(k, st.n - 1))
         val n = trim(k, if (st2.n > 0) st2.indexAt(t) else 0)
-        if (n > 0) toast("The phone is nearly full: the oldest samples were removed from memory.")
+        if (n > 0) toast("The phone is nearly full: the oldest samples were removed from memory" +
+            if (recorder.error != null) ", although auto-save could not save them." else ".")
     }
 
     /** Fills dp12 = p - p2 and pavg for the sensor 1 samples that sensor 2 already covers. */
@@ -680,14 +684,33 @@ class Engine(private val platform: Platform) : ReaderListener {
 
     // ---- recording ----
 
-    private fun record() {
-        recorder.write(stores, arrayOf(info, info2), time.midnight)
+    /** Hands the new rows to the file writer and applies the memory limit. `now`: after an error, try again at once. */
+    private fun record(now: Boolean = false) {
+        recorder.write(stores, arrayOf(info, info2), time.midnight, now)
         updateGaps()
         val keepH = recorder.cfg.num("keep_h", 0.0)
         // only while recording live: an opened record is shown whole
         if (!recorder.enabled || keepH <= 0 || st.n == 0 || reader == null) return
         val cut = st.last(C_T) - keepH * 3600
-        trim(Math.min(st.indexAt(cut), recorder.written[1]), if (st2.n > 0) Math.min(st2.indexAt(cut), recorder.written[2]) else 0)
+        trim(Math.min(st.indexAt(cut), recorder.synced(1)), if (st2.n > 0) Math.min(st2.indexAt(cut), recorder.synced(2)) else 0)
+    }
+
+    /** Hands over everything and waits until it is in the files, but at most a second without progress. Returns how many
+     *  samples and events are still missing (0 with auto-save off). */
+    private fun saveRest(): Int {
+        fun left() = recorder.missing().let { it.first + it.second }
+        record(true)
+        var left = left()
+        var end = monoS() + 1
+        while (left > 0 && monoS() < end) {
+            recorder.drain(200)
+            if (recorder.stuck) break
+            record()
+            val before = left
+            left = left()
+            if (left < before) end = monoS() + 1
+        }
+        return if (recorder.error == null) 0 else left  // no error: the writer is only busy (compressing)
     }
 
     private fun trim(k1: Int, k2: Int): Int {
@@ -737,7 +760,8 @@ class Engine(private val platform: Platform) : ReaderListener {
         val c = alarmsCfg
         val live = reader != null
         val now = monoS()
-        val out = linkedMapOf<String, String?>("pressure" to null, "stopped1" to null, "stopped2" to null, "link" to null, "pulse" to null)
+        val out = linkedMapOf<String, String?>("pressure" to null, "stopped1" to null, "stopped2" to null, "link" to null, "pulse" to null,
+            "saving" to recorder.error?.let { if (live) "Auto-save failed: $it" else null })
         if (c.bool("pressure", false) && live && st.n > 0) {
             val m = meanOf(st.slice(C_P, st.startOfLast(1.0), st.n))
             val lo = c.num("p_min", 95000.0)
@@ -769,7 +793,8 @@ class Engine(private val platform: Platform) : ReaderListener {
     }
 
     val alarmBanner: String get() = if (alarms.on) alarms.banner else ""
-    private val alarmsEnabled get() = alarmsCfg.bool("pressure", false) || alarmsCfg.bool("stopped", false) || alarmsCfg.bool("pulse", false)
+    private val alarmsEnabled get() = alarmsCfg.bool("pressure", false) || alarmsCfg.bool("stopped", false) ||
+        alarmsCfg.bool("pulse", false) || recorder.enabled
 
     // ---- events ----
 
@@ -1021,7 +1046,19 @@ class Engine(private val platform: Platform) : ReaderListener {
 
     /** Samples that would be lost by opening a recording. */
     @Synchronized
-    fun unsaved(): Int = Math.max(0, st.n - if (recorder.enabled) recorder.written[1] else 0)
+    fun unsaved(): Int {
+        saveRest()
+        return Math.max(0, st.n - if (recorder.enabled) recorder.written(1) else 0)
+    }
+
+    /** Why clearing now would lose data, null: it would not. */
+    @Synchronized
+    fun clearLoses(): String? {
+        if (saveRest() == 0) return null
+        val (n, k) = recorder.missing()
+        val what = listOf(if (n > 0) "${grouped(n)} sample${plural(n)}" else "", if (k > 0) "$k event${plural(k)}" else "").filter { it.isNotEmpty() }
+        return "${what.joinToString(" and ")} not in a file yet. Auto-save failed: ${recorder.error}"
+    }
 
     @Synchronized
     fun open(files: List<Source>) {
@@ -1186,8 +1223,8 @@ class Engine(private val platform: Platform) : ReaderListener {
 
     /** Waits until everything recorded so far is in the files. */
     fun flush(seconds: Long): Boolean {
-        synchronized(this) { record() }
-        return recorder.drain(seconds)
+        synchronized(this) { record(true) }
+        return recorder.drain(seconds * 1000)
     }
 
     companion object {

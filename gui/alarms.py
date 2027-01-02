@@ -1,5 +1,5 @@
 """
-Alarms: pressure out of range, a sensor that stops sending, strong pulses.
+Alarms: pressure out of range, a sensor that stops sending, strong pulses, auto-save failing.
 
 Only while streaming live (an opened recording raises none). An alarm shows as a red
 banner in the status bar, an entry in the event log when it starts and when it clears
@@ -11,6 +11,7 @@ alarm is on, else 0) when publishing is on.
   stopped   no samples from a running sensor for 2 s (or five sample intervals at a slow
             fixed rate) while connected; also a broken connection (unplugged, board reset)
   pulse     a detected pulse with |peak| above the limit; shown for 10 s
+  saving    auto-save is on and cannot write (always on, without a checkbox)
 """
 
 from __future__ import annotations

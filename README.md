@@ -106,6 +106,7 @@ The code is in `firmware/src/net.h` and `gui/wifi.py`.
 | `s` / `x` | start / stop streaming |
 | `i` | print `#INFO` |
 | `scan` | `#FOUND i2c bmp581@0x47 bmp280@0x76 bme280@0x77` |
+| `sync <number>` | `#SYNC <number> <micros()>`, answered at once: compares the board's clock with the computer's (firmware 1.1.0 or newer) |
 | `screen` | `#SCREEN <address or none> <picture as hex>`: what the display shows (Pico) |
 | `wifi` / `wifi scan` | `#WIFI state=… ssid=<hex> ip=…` / one `#NET` line per network, then `#NETS` (XIAO) |
 | `wifi sleep on` / `wifi sleep off` | let the radio sleep between data packets, saved on the board (XIAO) |
@@ -115,7 +116,7 @@ The code is in `firmware/src/net.h` and `gui/wifi.py`.
 | `set2 k=v …` | the same keys for sensor 2, plus `sensor=off` (default at power-up; the GUI sends `auto`) |
 | `set k=v …` | `sensor=auto\|bmp280\|bme280\|bmp581 bus=i2c\|spi addr=0x47\|auto cs=10 clk=<Hz> osr_p=.. osr_t=.. osr_h=.. iir=.. rate=<Hz>\|0` |
 
-Values are snapped down to the nearest valid setting. `#INFO` reports what was actually applied, including `conv_ms`, `p_lsb`, `T_lsb`, `osr_h` and `H_lsb`. Data lines have the form `seq,t_us,p_raw,T_raw`; a BME280 with humidity on appends `,H_raw` (RH = H_raw·H_lsb in %), and `#COLS` says which form is sent. `osr_h` is ignored by the BMP280 and BMP581. Sensor 2 reports with `#INFO2` / `#COLS2`, and its data lines start with `2:`. Both sensors' `t_us` come from the same `micros()` clock. `auto` never picks the address or chip select that the other sensor is using. A sensor that is not found is retried every second, so it can be plugged in later; sensor 2 on `auto` searches quietly. A sensor that stops answering is reported (`#ERR`, then `#INFO`/`#INFO2` with `ok=0`) and searched for again. `t_us` is `micros()` at the end of the conversion; it wraps after 71.6 min, and the GUI unwraps it.
+Values are snapped down to the nearest valid setting. `#INFO` reports what was actually applied and the version of the firmware (`fw=1.1.0`; 1.0.0 and older do not report one), including `conv_ms`, `p_lsb`, `T_lsb`, `osr_h` and `H_lsb`. Data lines have the form `seq,t_us,p_raw,T_raw`; a BME280 with humidity on appends `,H_raw` (RH = H_raw·H_lsb in %), and `#COLS` says which form is sent. `osr_h` is ignored by the BMP280 and BMP581. Sensor 2 reports with `#INFO2` / `#COLS2`, and its data lines start with `2:`. Both sensors' `t_us` come from the same `micros()` clock. `auto` never picks the address or chip select that the other sensor is using. A sensor that is not found is retried every second, so it can be plugged in later; sensor 2 on `auto` searches quietly. A sensor that stops answering is reported (`#ERR`, then `#INFO`/`#INFO2` with `ok=0`) and searched for again. `t_us` is `micros()` at the end of the conversion; it wraps after 71.6 min, and the GUI unwraps it.
 
 ## Cases
 
@@ -196,6 +197,7 @@ Shortcuts: Ctrl+R connect · Ctrl+O open recordings · Ctrl+S save CSV · Ctrl+N
   - IIR −3 dB bandwidth
 - **Device:** the settings the firmware actually applied, and the sensors found by **Scan bus**.
 - **Board name and ID** (`gui/boards.py`, Device section): every board has a factory ID, which it reports as its USB serial number; no firmware support is needed. Give a connected board a name, e.g. where it stands. The viewer remembers it by the ID, so it stays right when the COM port changes, and shows it in the status bar. The ID belongs to the board, not to the sensor wired to it.
+- **PC clock** (Device section, firmware 1.1.0 or newer): how far the computer's clock is ahead of the time axis, and after 5 minutes the drift in ppm. See [Clock comparison](#clock-comparison-guiclocksyncpy).
 - Settings are saved and sent automatically on the next connect.
 
 ### Look
@@ -211,8 +213,8 @@ Shortcuts: Ctrl+R connect · Ctrl+O open recordings · Ctrl+S save CSV · Ctrl+N
 
 - The plots are the DataLogger's own `SinglePlotWidget` and `MultiPlotWidget` (pyleco-extras, MIT), vendored in `gui/datalogger_plots/`. Changes: `pint` is optional, the window box counts seconds, a plot keeps a channel that is missing right now, and the plots ask the main window for display data (see below).
 - All raw samples are stored and shown. Long ranges are drawn as a min/max envelope (1–4 chunks per screen pixel) taken from a pyramid that grows with the data, so single spikes stay visible and a frame costs the same at 100 k or 20 M samples (about 7 ms for two plots). Zoom in (mouse wheel or drag) and the raw samples come back; right-click → *View All* returns to following the data.
-- `t` is the **time of day in seconds since midnight UTC**, the same time base as the pyleco DataLogger's `time`, so both records line up directly (Central European time is UTC+1 in winter, UTC+2 in summer). It is anchored to the PC clock when streaming starts and then counted with the board's microsecond stamps, so the sample spacing stays exact; over hours the board's crystal may drift from the PC clock by up to about a second. A record that runs past midnight keeps counting beyond 86400 s. The CSV header names the day (`t_s = seconds since midnight UTC of YYYY-MM-DD`).
-- Channels: `t` (s), `p` (Pa), `T` (°C), `RH` (%, BME280 only, otherwise empty), `dt` (ms), `seq`. With a second sensor also `p2`, `T2`, `RH2`, `dt2`, `seq2` (its own samples on the same time axis) and `dp12` = p − p2, with p2 interpolated to sensor 1's sample times. `pavg` = (p + p2)/2 on the same times, with the zeroed offset taken out (= p − dp12/2): two independent sensors averaged, so about √2 less noise than either one. Without Zero it sits halfway between the two.
+- `t` is the **time of day in seconds since midnight UTC**, the same time base as the pyleco DataLogger's `time`, so both records line up directly (Central European time is UTC+1 in winter, UTC+2 in summer). It is anchored to the PC clock when streaming starts and then counted with the board's microsecond stamps, so the sample spacing stays exact; the board's crystal is off by some tens of ppm, a few seconds per day, which the [clock comparison](#clock-comparison-guiclocksyncpy) records. A record that runs past midnight keeps counting beyond 86400 s. The CSV header names the day (`t_s = seconds since midnight UTC of YYYY-MM-DD`).
+- Channels: `t` (s), `p` (Pa), `T` (°C), `RH` (%, BME280 only, otherwise empty), `dt` (ms), `seq`. With a second sensor also `p2`, `T2`, `RH2`, `dt2`, `seq2` (its own samples on the same time axis) and `dp12` = p − p2, with p2 interpolated to sensor 1's sample times. `p_tc` and `p_tc2` are p and p2 with the [temperature correction](#temperature-correction-guicorrectionpy). `pavg` = (p + p2)/2 on the same times, with the zeroed offset taken out (= p − dp12/2): two independent sensors averaged, so about √2 less noise than either one. Without Zero it sits halfway between the two.
 - Saving with two sensors writes `<name>.csv` (sensor 1 plus a `dp12` column) and `<name>_sensor2.csv` (sensor 2's own samples). Ctrl+S saves everything to CSV, with the device settings in the header. Writing takes about 1.5 s per million samples and runs in the background (progress in the status bar), so recording and plotting go on; samples that arrive after you pressed Save are not in the file.
 
 ### Two sensors: zeroing p − p2
@@ -223,20 +225,41 @@ Two sensors differ by a fixed offset, typically a few to tens of Pa. **Zero** (s
 
 Extra channels for the plots (Display filters section): `p_lp`, the moving average of p over the low-pass time (default 0.1 s, smooths the noise), and `p_hp`, p minus its moving average over the high-pass time (default 10 s, removes the weather drift so pulses stand out). With a second sensor also `p_lp2` and `p_hp2`. Both are causal, so they follow live data, and exact for uneven spacing. A running sum keeps them cheap even with a 1 h window (0.4 ms per batch). Changing a time recomputes them over all data. The recorded data and all files stay raw.
 
+### Temperature correction (`gui/correction.py`)
+
+The pressure a sensor reports depends slightly on its temperature. The channels `p_tc` and `p_tc2` correct that: p_tc = p − offset − coefficient · (T − reference temperature). The values belong to the board and its sensor 1 or 2 and are remembered by the board ID. p and the samples in all files stay as measured; the files name the correction in their header (`# correction offset_Pa=… coef_Pa_per_K=… T_ref_degC=…`), and opening them applies it again (or the board's present one, if it has one).
+
+- **Fit…** finds the values. One sensor alone cannot tell its temperature drift from the weather, so it needs a second one that stood next to it at the same height: either sensor 2 of the same board or the recording of another board. It compares means over 10 s and ignores outliers such as a touched sensor.
+- The temperature must have changed by at least 1 K, better several, over at least 5 minutes in common. Warming one of the sensors slowly works; several hours give better values than minutes, and the result shows its uncertainty before you accept it.
+- The fit makes the sensor agree with the *other* one. It removes the difference between the two, not the error that both have in common.
+
 ### Automatic saving (`gui/recording.py`)
 
-With **Save all samples automatically** (Recording section, on by default) every sample is written to disk while it is recorded, so a crash, a power cut or a full memory loses at most about a second.
+With **Save all samples automatically** (Recording section, on by default) every sample is written to disk while it is recorded, so a crash or a full memory loses at most about a second, a power cut about two.
 
-- Files go to the folder shown (default `Documents/Isobar logs`), one per sensor (`<start>_<sensor>.csv`, `<start>_<sensor>_sensor2.csv`; with a named board `<start>_<sensor>_<name>.csv`) in the same format as Save CSV, so `analyze_doors.py` and **Open** read them directly. `dp12` and `pavg` are not written; they follow from the two files (and are rebuilt when you open them).
+- Files go to the folder shown (default `Documents/Isobar logs`), one per sensor (`<start>_<sensor>.csv`, `<start>_<sensor>_sensor2.csv`; with a named board `<start>_<sensor>_<name>.csv`) in the same format as Save CSV, so **Open** reads them directly. `dp12` and `pavg` are not written; they follow from the two files (and are rebuilt when you open them).
 - A new file starts every hour, 6 hours or day (aligned to UTC like the time axis), when the sensor settings, the board or its name change (the header describes them) and when the data is cleared.
 - The header line `# board_id=… board_name=…` tells which board recorded the file. Opening a recording shows it again.
 - To record several boards at once, start one viewer per board. If two files would get the same name, the second one gets `-2`.
-- **Compress finished files** gzips each file once it is complete (about 4× smaller). The file being written is always plain CSV, readable after a crash. Disk use is about 55 bytes per sample: 2.4 GB per day at 500 Sa/s, 0.6 GB compressed.
+- **If writing fails** (network folder offline, drive unplugged, disk full), an alarm says so and the samples stay in memory. The viewer tries again every 5 s; then a new file starts with everything that is missing, and so do the notes and alarms. Clearing the data or closing the viewer meanwhile asks first, and closing offers Save CSV.
+- **Finished files** stay CSV, are compressed (`.csv.gz`, the default, about 4× smaller) or become Parquet (about 6× smaller, see below). The file being written is always plain CSV, readable after a crash. Disk use is about 55 bytes per sample: 2.4 GB per day at 500 Sa/s, 0.6 GB compressed, 0.4 GB as Parquet.
 - **In memory** limits how much the viewer keeps (last hour / 6 h / 24 h). Older samples leave the memory and the plots but stay in the files, so the viewer can run for weeks. The limit only applies while saving automatically; Save CSV then saves what is still in memory.
+
+### Parquet (optional, `gui/parquet.py`)
+
+Needs `pip install pyarrow`. Parquet files are smaller than compressed CSV, and pandas, Polars, DuckDB or MATLAB read them directly and much faster: `pandas.read_parquet("….parquet")`. The columns have the same names, the values are the same to the last digit, and the header lines are kept in the metadata (`isobar_header`). The CSV file is only removed when its copy is complete and on the disk. Events stay in their own CSV file.
+
+`python gui/parquet.py <files>` converts recordings in both directions and keeps the originals. The viewer 1.0.0 and the Android app cannot open Parquet files; convert them back to CSV for that.
+
+### Clock comparison (`gui/clocksync.py`)
+
+The time axis is set to the computer's clock when the samples start and then counts with the board's crystal. So that recordings of several boards can be compared over hours, the viewer asks the board for its clock every minute (10 questions, the one with the fastest answer counts). The result goes to the events file as an entry `clock` with `offset` (to be added to the recording's times) and `error`, both in seconds. The samples themselves stay as they are, and nothing extra happens with older firmware.
+
+With **Opened recordings: times by the PC clock** (Recording section, off by default) the viewer moves the times of opened recordings by these offsets, events included. This corrects the board's clock, not the computer's: with two computers, both must be set by the same time server.
 
 ### Opening recordings (Ctrl+O)
 
-**Open** loads saved recordings into the viewer (disconnected), with all its tools: zoom, evaluation, events, analysis. Use it for files from Save CSV or the auto-save, `.csv` or `.csv.gz`.
+**Open** loads saved recordings into the viewer (disconnected), with all its tools: zoom, evaluation, events, analysis. Use it for files from Save CSV or the auto-save, `.csv`, `.csv.gz` or `.parquet`.
 
 - Select several files to see them as one record (e.g. the hourly auto-save files of a day). They are joined in time order and duplicates are dropped.
 - The sensor 2 file and the events file next to a sensor 1 file are found automatically. Notes and alarms come from the events file; pulses are detected again with the current threshold.
@@ -245,7 +268,7 @@ With **Save all samples automatically** (Recording section, on by default) every
 
 ### Events (F3, `gui/events.py`)
 
-**Detect pulses** finds door and window pulses live, with the method of `analyze_doors.py`: p low-passed at 10 Hz (zero phase) minus a 5 s running median; every stretch above the threshold is an event, stretches closer than 1.5 s merge. On the 9 h recording of 2026-12-12 the live detector finds the same 82 events as the offline analysis (peaks within 0.05 Pa).
+**Detect pulses** finds door and window pulses live: p low-passed at 10 Hz (zero phase) minus a 5 s running median; every stretch above the threshold is an event, stretches closer than 1.5 s merge. On a recording of 9 h the live detector finds the same 82 events as an analysis of the whole file at once (peaks within 0.05 Pa).
 
 - The event log (bottom dock) lists time, class, peak, FWHM, 10–90 % rise, duration and, with a second sensor, its peak and delay (cross-correlation). Events are reported about 5 s after the pulse (the filter needs data on both sides).
 - Every event is a dashed marker line in the plots with a time axis. Double-click a row to zoom the plots to it; the plot's "A" button returns to live.
@@ -269,8 +292,9 @@ Alarms are set in the Alarms section and are only raised while streaming live:
 - **Pressure outside** a range: the mean of the last second, so a single noisy sample or a door pulse does not trigger it.
 - **A sensor stops sending** (on by default): no samples from a running sensor for 2 s (or five sample intervals at a slow fixed rate), or the connection broke (unplugged, board reset).
 - **Pulse stronger than** a limit (needs Detect pulses).
+- **Auto-save failed:** automatic saving is on, but cannot write. This one is always on.
 
-An alarm shows as a red banner in the status bar and as entries in the event log when it starts and when it clears (with its duration). With **Beep** you also hear it start. When LECO publishing is on, the DataLogger gets `alarm` (1 while any alarm is on, else 0).
+An alarm shows as a red banner in the status bar and as entries in the event log when it starts and when it clears (with its duration). With **Beep** you also hear it start. When LECO publishing is on, the DataLogger gets `alarm` (1 while any alarm is on, else 0), unless all alarms and automatic saving are off.
 
 ### Publishing to a pyleco DataLogger (optional, `gui/leco.py`)
 
@@ -282,6 +306,42 @@ Turn on **Publish live values** in the LECO section of the settings panel. This 
 - The DataLogger's value at time τ covers roughly the 50 ms ending 25 ms before τ (serial batching and the publish interval). The full-rate data stays in the viewer and its CSV, on the same time axis.
 - Publishing never blocks the recording. Without a proxy server the messages are simply dropped (ZeroMQ cannot tell), so check the DataLogger when setting up.
 
+## Recorder without a window (`gui/recorder.py`)
+
+Records a board for weeks without a screen, e.g. on a Raspberry Pi, and can publish the values to Home Assistant. It needs Python 3.11 or newer, numpy and pyserial, but no Qt.
+
+```
+pip install -r gui/requirements-recorder.txt
+python gui/recorder.py                                  # the first board on USB
+python gui/recorder.py --port 192.168.1.20 --name Attic --folder ~/isobar
+python gui/recorder.py --config recorder.toml           # all settings: gui/recorder.example.toml
+```
+
+- The files are the same as the viewer's, with the same care: what cannot be written stays in memory and is saved later. Open them with the viewer, also while the recorder runs.
+- A board that is unplugged or switched off is looked for until it is back. Ctrl+C or SIGTERM closes the files and ends the recorder.
+- One program at a time can use a board: stop the recorder before the viewer connects to the same one.
+- On Linux the user must be allowed to use serial ports: `sudo usermod -aG dialout $USER`, then sign in again.
+
+**Home Assistant:** `pip install "paho-mqtt>=2"` and add `--mqtt <server>` (or the `[mqtt]` section of the settings file, for user, password file and TLS). With Home Assistant's MQTT integration the board appears by itself as a device with pressure (mean, lowest and highest of the last 10 s), temperature, humidity, sample rate, missed samples and a warning when saving fails. Everybody else finds the values as JSON under `isobar/<board ID>/state` and `online`/`offline` under `…/status`. A server that is not reachable never holds up the recording.
+
+**Start with the computer** (systemd), as `/etc/systemd/system/isobar.service`, then `sudo systemctl enable --now isobar`:
+
+```
+[Unit]
+Description=Isobar Logger recorder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+ExecStart=/home/pi/isobar-logger/venv/bin/python /home/pi/isobar-logger/gui/recorder.py --config /home/pi/recorder.toml
+Restart=on-failure
+TimeoutStopSec=40
+
+[Install]
+WantedBy=multi-user.target
+```
+
 ## Android app (`android/`)
 
 The viewer for the phone: the same boards, files and analysis, over WiFi (XIAO) or a USB cable, and it goes on recording with the screen off. It needs Android 8 or newer; the boards need no other firmware. Installation, differences from the desktop viewer and how to build it are in [android/README.md](android/README.md).
@@ -291,6 +351,14 @@ The viewer for the phone: the same boards, files and analysis, over WiFi (XIAO) 
 <img src="android/images/events.png" alt="Detected pulses in the app" width="30%">
 <img src="android/images/analysis.png" alt="Noise analysis in the app" width="30%">
 </p>
+
+## Tests
+
+GitHub runs all of them on every push (`.github/workflows/tests.yml`) and builds the firmware for every board. None needs a board or a sensor.
+
+- **Viewer:** `pip install -r tests/requirements.txt`, then `python -m pytest tests`. Auto-save on a drive that fails, is full or unplugged, opening recordings, closing with unsaved samples, clock comparison, temperature correction, Parquet, and the recorder with an emulated board and a local MQTT server. The tests use settings and folders of their own.
+- **BMP581 driver:** in `firmware/host_test`, `g++ -std=c++17 -O2 -Istub -I../src polling.cpp -o polling && ./polling`. Counts the bus transfers per sample with an emulated sensor, also long after power-up.
+- **Android app:** `android/tools/test_desktop.sh gui` on Ubuntu or Debian, see [android/README.md](android/README.md#tests).
 
 ## Datasheet numbers used (`gui/sensor_specs.py`)
 

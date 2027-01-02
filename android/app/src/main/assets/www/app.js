@@ -208,7 +208,9 @@ const app = {
   },
 
   async clear() {
-    if (this.frame.n && await ask('Clear data', 'All samples and events leave the app. Files that were saved stay.', 'Clear')) cmd('clear');
+    if (!this.frame.n || !await ask('Clear data', 'All samples and events leave the app. Files that were saved stay.', 'Clear')) return;
+    const a = await cmd('clear');
+    if (a.ask && await ask('Clear data', a.ask, 'Discard')) cmd('clear', { force: true });
   },
 
   async saveSheet() {

@@ -1,0 +1,72 @@
+# Builds every firmware and runs all tests that need no board. Publishes nothing, uses no secrets.
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # grouped by platform, so that each one is downloaded and cached once (about 1 GB for the XIAO)
+        include:
+          - platform: teensy
+            builds: -e teensy41
+          - platform: pico
+            builds: -e pico -e picow -e pico2 -e pico2w
+          - platform: xiao
+            builds: -e xiao_c6
+    name: Firmware (${{ matrix.platform }})
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.platformio
+          key: platformio-${{ matrix.platform }}-${{ hashFiles('firmware/platformio.ini') }}
+      - run: pip install platformio==6.2.0
+      - run: pio run -d firmware ${{ matrix.builds }}
+
+  sensor-driver:
+    name: BMP581 driver (emulated sensor)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: g++ -std=c++17 -O2 -Istub -I../src polling.cpp -o polling && ./polling
+        working-directory: firmware/host_test
+
+  viewer:
+    name: Viewer
+    runs-on: ubuntu-24.04
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+      - run: pip install -r gui/requirements.txt -r tests/requirements.txt
+      - run: python -m pytest tests
+
+  app:
+    name: Android app (engine on a computer)
+    runs-on: ubuntu-24.04
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: >
+          sudo apt-get update && sudo apt-get install -y kotlin libandroid-23-java default-jdk-headless
+          libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1
+      - run: pip install -r gui/requirements.txt pyleco
+      - run: android/tools/test_desktop.sh gui

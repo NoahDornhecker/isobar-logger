@@ -63,6 +63,18 @@ try:
     check("10 M samples with 512 MB heap", h["n"] == n and c["mm"][1] == round(p.max(), 6), f"opened in {dt:.0f} s ({os.path.getsize(path) / 1e6:.0f} MB), frame {ms:.0f} ms, spike kept: {h['data'][c['at'] + c['n']:c['at'] + 2 * c['n']].max():.2f}")
     t0 = time.time(); id0 = h["aid"]; cmd("analyse", key="p", range=0); wait("analysis", lambda: frame()["aid"] > id0, 90); check("analysis of all of it", True, f"{time.time() - t0:.0f} s"); print("     ", end=""); b = get("/api/analysis"); print(json.loads(b[4:4 + struct.unpack('<i', b[:4])[0]])["text"][:330])
     os.remove(path); shutil.rmtree(D)
+    # ---- the folder cannot be written for a while ----
+    def seq(): return read_records([p for p in glob.glob(D + "*.csv*") if "_events" not in p and "_sensor2" not in p])["cols1"]["seq"]
+    open(D[:-1], "w").close()  # a file in the place of the folder
+    cmd("apply", settings={**config()["settings"], "sensor": "bmp581", "s2_mode": "off"}, clear=True)
+    cmd("recording", **{**config()["recording"], "compress": False}); cmd("clear", force=True); cmd("connect", port="SIMULATOR")
+    wait("alarm", lambda: "Auto-save failed" in frame()["alarm"]); check("alarm when saving fails", "cannot be created" in frame()["alarm"], frame()["alarm"])
+    cmd("addNote", t=cmd("noteTime")["t"], text="during the outage"); time.sleep(7)
+    a = cmd("clear"); n = frame()["n"]; check("clearing asks first", "not in a file yet" in a.get("ask", "") and n > 3000, str(a))
+    os.remove(D[:-1]); wait("saving again", lambda: not frame()["alarm"]); time.sleep(1.5); cmd("disconnect"); wait("off", lambda: not frame()["connected"]); time.sleep(1.5)
+    s = seq(); check("nothing is missing after the outage", len(s) == frame()["n"] > n and np.array_equal(s, s[0] + np.arange(len(s))), f"{len(s)} samples")
+    ev = [e.get("text", "") for p in glob.glob(D + "*_events.csv") for e in read_events(p)]; check("note and alarm are saved once", ev.count("during the outage") == 1 and sum("Auto-save failed" in e for e in ev) == 2, str(ev))
+    check("clearing does not ask now", "ask" not in cmd("clear") and frame()["n"] == 0); get("/test/idle"); time.sleep(0.5); shutil.rmtree(D)
     # ---- memory limit ----
     cmd("apply", settings={**config()["settings"], "sensor": "bmp581"}, clear=True)
     cmd("recording", **{**config()["recording"], "keep_h": 0.01, "compress": False}); cmd("clear"); cmd("connect", port="SIMULATOR"); most, dropped = 0, 0

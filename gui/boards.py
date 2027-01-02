@@ -17,7 +17,6 @@ import re
 from typing import Iterable, Optional
 
 import serial.tools.list_ports
-from qtpy import QtCore
 
 log = logging.getLogger(__name__)
 
@@ -53,13 +52,17 @@ def clean(name: str) -> str:
 
 
 def names() -> dict[str, str]:
-    """All named boards, ID -> name."""
+    """All named boards, ID -> name (viewer only)."""
+    from qtpy import QtCore  # not at the top: the recorder without a window works without Qt
+
     d = QtCore.QSettings().value("boards")
     return {str(k): str(v) for k, v in d.items()} if isinstance(d, dict) else {}
 
 
 def set_name(board_id: str, name: str) -> None:
-    """Name a board ("" forgets the name)."""
+    """Name a board ("" forgets the name; viewer only)."""
+    from qtpy import QtCore
+
     s = QtCore.QSettings()
     s.sync()  # another viewer may have named its board meanwhile
     d = names()

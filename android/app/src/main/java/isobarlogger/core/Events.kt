@@ -215,8 +215,9 @@ object EventFile {
 
     private fun n(x: Double, d: Int) = if (isNum(x)) fix(x, d) else ""
 
-    fun row(e: Event, midnight: Double?): String = listOf(
-        e.kind, clockText(midnight, e.t, 3), fix(e.t, 6), e.cls, n(e.peak, 3), n(e.fwhmMs, 3), n(e.riseMs, 3),
+    /** One line; `shift` is added to the time if the file counts from another midnight than the event. */
+    fun row(e: Event, midnight: Double?, shift: Double = 0.0): String = listOf(
+        e.kind, clockText(midnight, e.t + shift, 3), fix(e.t + shift, 6), e.cls, n(e.peak, 3), n(e.fwhmMs, 3), n(e.riseMs, 3),
         n(e.durS, 3), n(e.peak2, 3), n(e.delayMs, 3), quote(e.text)
     ).joinToString(",") + "\r\n"
 

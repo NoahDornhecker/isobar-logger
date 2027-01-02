@@ -41,12 +41,12 @@ private class Run(val sampleEvery: Double, vendorId: Int = 0x2E8A) : ReaderListe
             while (e >= 0) {
                 val cmd = r.substring(at, e)
                 at = e + 1
-                if (cmd == "s") { streaming = true; seq = 0; c.send("#INFO sensor=BMP581 ok=1\n".toByteArray()) }
+                if (cmd == "s") { streaming = true; seq = 0; t = System.nanoTime(); c.send("#INFO sensor=BMP581 ok=1\n".toByteArray()) }
                 if (cmd == "x") streaming = false
                 e = r.indexOf('\n', at)
             }
             if (streaming && System.nanoTime() > t) {
-                t = System.nanoTime() + (sampleEvery * 1e9).toLong()
+                t += (sampleEvery * 1e9).toLong()  // not from now on: on a slow computer the delays would add up
                 val s = "${seq},${seq * 2000},6484800,1474560\n".toByteArray()
                 val cut = (seq % s.size).toInt()  // packets do not respect the lines
                 for (part in listOf(s.copyOfRange(0, cut), s.copyOfRange(cut, s.size))) if (part.isNotEmpty()) while (!c.send(part)) { lost.incrementAndGet(); Thread.sleep(1); if (!plugged || !streaming) break }

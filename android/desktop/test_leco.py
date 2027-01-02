@@ -36,7 +36,8 @@ try:
     rate = (len(got) - 1) / (time.time() - t0) if got else 0
     check("messages arrive", len(got) == 200 and 45 < rate < 55, f"{len(got)} at {rate:.1f} Hz")
     d = [m.data for m in got]
-    check("variables", {"p", "p_min", "p_max", "dp", "T", "p2", "T2", "dp12", "pavg", "alarm"} == set(d[50]), str({k: round(v, 3) for k, v in d[50].items()}))
+    several = {k: v for x in d[50:60] for k, v in x.items()}  # one alone may fall between two batches of samples
+    check("variables", {"p", "p_min", "p_max", "dp", "T", "p2", "T2", "dp12", "pavg", "alarm"} == set(several), str({k: round(v, 3) for k, v in several.items()}))
     check("values", all(x["p_min"] <= x["p"] <= x["p_max"] for x in d if "p" in x) and abs(np.mean([x["dp12"] for x in d if "dp12" in x]) + 4) < 1)
     sub.close(); time.sleep(0.3)
     cmd("leco", **{**cfg, "enabled": False}); check("off", status()[0] == "Off")

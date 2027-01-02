@@ -1,11 +1,13 @@
-PyQt6
-qtpy
-pyqtgraph>=0.13
-numpy
-pandas
-scipy
-pyserial
+PyQt6>=6.8
+qtpy>=2.4.3
+pyqtgraph>=0.14
+numpy>=2.2.5
+pandas>=2.2.3
+scipy>=1.15.2
+pyserial>=3.5
 # optional, only used for unit labels if present:
 # pint
 # optional, for publishing to a pyleco DataLogger (settings panel, LECO):
 # pyleco
+# optional, for Parquet files (settings panel, Recording):
+# pyarrow

@@ -19,6 +19,7 @@
 //     finds the board without knowing its address.
 #pragma once
 #include "platform.h"
+#include "version.h"
 
 static bool streaming = false;
 
@@ -201,7 +202,7 @@ static bool mayStop() { return owner == source; }
 static char id[13] = "";  // MAC address, also the USB serial number (there with colons)
 
 static void hello(char *buf, size_t len) {
-  snprintf(buf, len, "#HELLO isobar board=%s id=%s port=%u\n", LOGGER_BOARD, id, PORT);
+  snprintf(buf, len, "#HELLO isobar board=%s id=%s port=%u fw=" FIRMWARE_VERSION "\n", LOGGER_BOARD, id, PORT);
 }
 
 // ---- WiFi network ----
@@ -613,7 +614,7 @@ static void sendBacklog() {
   if (radioSleep) {
     if (!burst && millis() - last < BURST_MS) return;
     burst = true;
-  } else if (backlog.waiting() < PACKET && millis() - last < SEND_MS) {
+  } else if (!burst && backlog.waiting() < PACKET && millis() - last < SEND_MS) {
     return;
   }
   for (uint8_t i = 0; i < 2 && backlog.waiting(); i++) {

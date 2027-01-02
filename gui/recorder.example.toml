@@ -1,0 +1,27 @@
+# Settings of recorder.py (python recorder.py --config recorder.toml). Every line is optional.
+
+port = "auto"            # first board on USB; or "/dev/ttyACM0", "COM5", "192.168.1.20"
+name = "Attic"           # of the board, for the file names
+folder = "~/isobar"      # empty: "Isobar logs" in the documents folder
+every_h = 1              # a new file every 1, 6 or 24 hours
+finished = "gz"          # finished files: csv, gz (compressed) or parquet (needs pyarrow)
+
+[sensor]                 # as in the viewer's settings panel
+sensor = "auto"
+osr_p = 1
+osr_t = 1
+iir = 0
+rate = 0.0               # samples per second, 0 = as many as possible
+s2_mode = "auto"         # second sensor: off, auto, bmp280, bme280, bmp581
+
+#[mqtt]                  # needs paho-mqtt; Home Assistant finds the values by itself
+#host = "homeassistant.local"
+#user = "isobar"
+#password_file = "~/.isobar-mqtt"   # or the environment variable ISOBAR_MQTT_PASSWORD
+#tls = false
+#every_s = 10
+
+#[correction]            # temperature correction for MQTT and the file headers; the samples stay raw
+#offset = 0.0            # Pa
+#coef = 0.0              # Pa/K
+#t_ref = 25.0            # degC

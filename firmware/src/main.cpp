@@ -9,6 +9,7 @@
 //     i                      print #INFO (and #INFO2)
 //     scan                   look for sensors on I2C and on the SPI chip selects in use -> #FOUND ...
 //     screen                 what the display shows (Pico) -> #SCREEN <address|none> <1024 bytes hex>
+//     sync <number>          what the board's clock says -> #SYNC <number> <micros()>, to compare it with the host's
 //     r <reg> [n]            read n (1..32) raw registers of sensor 1 -> #REG <reg> <hex bytes>
 //     r2 <reg> [n]           the same for sensor 2 -> #REG2 ...
 //     set k=v [k=v ...]      change the settings of sensor 1 and re-initialise it. Keys:
@@ -32,12 +33,14 @@
 //       is reported (#ERR, then #INFO / #INFO2 with ok=0) and searched for again.
 //   device -> host
 //     #INFO sensor=.. chip_id=.. bus=.. clk=.. addr|cs=.. mode=.. osr_p=.. osr_t=.. osr_h=.. iir=..
-//           rate=.. conv_ms=.. p_lsb=.. T_lsb=.. H_lsb=.. ok=0|1 board=teensy41|pico|pico2|xiao_c6
+//           rate=.. conv_ms=.. p_lsb=.. T_lsb=.. H_lsb=.. ok=0|1 board=teensy41|pico|pico2|xiao_c6 fw=1.1.0
+//       fw: version of the firmware; 1.0.0 and older do not report it. Readers ignore keys they do not know.
 //       (Pico: an I2C sensor also reports its pins, sda=.. scl=..)
 //     #COLS seq,t_us,p_raw,T_raw[,H_raw]
 //     #INFO2 ... / #COLS2 ...            the same for sensor 2 (sensor=off when disabled)
 //     #FOUND <bus> [bmp581@0x47] [bmp280@0x76] [bme280@0x77] ...
 //     #ERR <message>                     sensor 2 messages start with "sensor 2: "
+//     #SYNC <number> <micros()>          answer to sync, sent at once; the same clock as t_us
 //     <seq>,<t_us>,<p_raw>,<T_raw>[,<H_raw>]     sensor 1 data (integers); p = p_raw*p_lsb [Pa],
 //                                                T = T_raw*T_lsb [degC], RH = H_raw*H_lsb [%]
 //     2:<seq>,<t_us>,<p_raw>,<T_raw>[,<H_raw>]   sensor 2 data, same form
@@ -57,7 +60,7 @@
 //           [reason=notfound|password|other|none code=..]       (also when the state changes)
 //     #NET rssi=.. sec=open|password|enterprise ssid=..         one per network found
 //     #NETS n=.. error=0|1                                      end of the list
-//     #HELLO isobar board=.. id=.. port=..                      TCP: first line; UDP: answer to ISOBAR?
+//     #HELLO isobar board=.. id=.. port=.. fw=..                TCP: first line; UDP: answer to ISOBAR?
 //     #RESUME 0|1                        1: the samples go on (some lines may come twice)
 //     #LINK rssi=.. waiting=..           TCP: every second; waiting = bytes in the buffer
 //     #BYE <reason>                      TCP: the board closes the connection
@@ -75,6 +78,7 @@
 #include "display.h"
 #include "platform.h"
 #include "sensor.h"
+#include "version.h"
 
 // One sensor slot: its own bus objects (address / chip select), driver instances and state.
 struct Channel {
@@ -168,7 +172,7 @@ static void printInfo(Channel &c) {
   const char *name = ok ? c.sensor->name() : (c.enabled() ? "none" : "off");
   out.printf(
       "#INFO%s sensor=%s chip_id=0x%02X bus=%s mode=%s osr_p=%u osr_t=%u osr_h=%u iir=%u rate=%g "
-      "conv_ms=%.2f p_lsb=%.10g T_lsb=%.10g H_lsb=%.10g ok=%d board=%s\n",
+      "conv_ms=%.2f p_lsb=%.10g T_lsb=%.10g H_lsb=%.10g ok=%d board=%s fw=" FIRMWARE_VERSION "\n",
       tag, name, ok ? c.sensor->chipId() : 0, b, ok ? c.sensor->modeName() : "-", c.applied.osr_p,
       c.applied.osr_t, c.applied.osr_h, c.applied.iir, (double)c.applied.rate,
       ok ? (double)c.sensor->convTimeMs() : 0.0, ok ? c.sensor->pLsb() : 1.0,
@@ -399,7 +403,9 @@ static void handleRegRead(Channel &c, char *args) {
 static void handleLine(char *line) {
   while (*line == ' ') line++;
   if (!*line) return;
-  if (!strcmp(line, "s")) {
+  if (!strncmp(line, "sync ", 5)) {
+    out.printf("#SYNC %.20s %lu\n", line + 5, (unsigned long)micros());
+  } else if (!strcmp(line, "s")) {
     net::startStream();
     for (Channel *c : {&ch1, &ch2}) {
       c->seq = 0;

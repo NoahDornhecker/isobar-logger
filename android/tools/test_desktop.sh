@@ -20,8 +20,13 @@ kt -no-jdk -classpath /usr/share/java/com.android.android-23.jar $S/core/*.kt -d
 kt -classpath $B/core.jar desktop/*.kt -d $B/desktop.jar
 javac -nowarn -d $B/usb desktop/usb-fake/android/hardware/usb/*.java
 kt -classpath $B/usb:$B/core.jar $S/viewer/UsbLink.kt desktop/usb-fake/UsbTest.kt -d $B/usb.jar
-echo "== USB driver";            java -cp $B/usb:$B/usb.jar:$B/core.jar:$STD UsbTestKt
-echo "== numbers";               python3 desktop/test_parity.py "$GUI" $CP
-echo "== WiFi, USB, recording";  python3 desktop/test_links.py "$GUI" $CP
-echo "== LECO";                  python3 desktop/test_leco.py $CP
-echo "== files (4 minutes)";     python3 desktop/test_files.py "$GUI" $CP
+# every test runs, also after one has failed
+bad=0
+run() { echo "== $1"; shift; "$@" || bad=1; }
+run "USB driver"            java -cp $B/usb:$B/usb.jar:$B/core.jar:$STD UsbTestKt
+run "numbers"               python3 desktop/test_parity.py "$GUI" $CP
+run "WiFi, USB, recording"  python3 desktop/test_links.py "$GUI" $CP
+run "LECO"                  python3 desktop/test_leco.py $CP
+run "auto-save on a failing storage" java -Xmx1g -cp $CP FaultsKt
+run "files (4 minutes)"     python3 desktop/test_files.py "$GUI" $CP
+exit $bad

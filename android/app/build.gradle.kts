@@ -15,8 +15,8 @@ android {
         // 34 on purpose: from 35 on the app would have to draw behind the system bars, from 37 on it would have to ask for
         // access to the local network. Installing it directly works on all Android versions up to 17.
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
     }
 
     // The key that signs the published app is not in the repository. keystore.properties (storeFile, storePassword, keyAlias,

@@ -67,7 +67,7 @@ class Api(private val e: Engine, private val platform: Platform, private val hos
         val head = synchronized(e) {
             val (gaps, more) = e.gaps()
             val rec = e.recorder.status()
-            val path = e.recorder.paths[1] ?: e.recorder.paths[2]
+            val path = e.recorder.path(1) ?: e.recorder.path(2)
             val h = obj(
                 "rev" to e.revision, "erev" to e.eventRevision, "drev" to e.dataRevision, "aid" to e.analysisId,
                 "connected" to e.connected, "busy" to e.busy, "status" to e.status, "sensor" to e.sensorText,
@@ -294,7 +294,7 @@ class Api(private val e: Engine, private val platform: Platform, private val hos
         val folder = e.recorder.folder
         val files = folder.listFiles()?.filter { it.isFile } ?: emptyList()
         val byName = files.associateBy { it.name }
-        val now = listOf(e.recorder.paths[1]?.name, e.recorder.paths[2]?.name)
+        val now = listOf(e.recorder.path(1)?.name, e.recorder.path(2)?.name)
         val list = files.filter { f ->
             val stem = stripExt(f.name)
             stem != f.name && !stem.endsWith("_events") && !stem.endsWith("_sensor2")
@@ -338,7 +338,11 @@ class Api(private val e: Engine, private val platform: Platform, private val hos
             "clearEvents" -> e.clearEvents()
             "noteTime" -> return e.noteTime().let { t -> obj("t" to t, "clock" to clockText(e.time.midnight, t)) }
             "addNote" -> e.addNote(a.num("t", Double.NaN), a.str("text", ""))
-            "clear" -> e.clearData()
+            "clear" -> {
+                val loses = if (a.bool("force", false)) null else e.clearLoses()
+                if (loses != null) return obj("ask" to loses)
+                e.clearData()
+            }
             "saveName" -> return synchronized(e) { obj("name" to e.saveName(), "n" to e.st.n) }
             "save" -> e.save(a.str("name", "")) { files -> if (a.bool("share", false) && files.isNotEmpty()) host.share(files) }
             "recordings" -> return recordings()

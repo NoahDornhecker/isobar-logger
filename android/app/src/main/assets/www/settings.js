@@ -238,7 +238,7 @@ const settingsPage = {
     const about = [
       this.sw('Light theme', () => document.documentElement.dataset.theme === 'light', v => app.setTheme(v ? 'light' : 'dark')),
       this.sw('Keep the screen on while connected', () => c().screen, v => { c().screen = v; cmd('ui', { key: 'screen', value: v }); }),
-      h('p.hint', { textContent: 'Isobar Logger for Android 1.2. MIT License, © 2026 Noah Dornhecker. Font: Barlow, SIL Open Font License 1.1.' }),
+      h('p.hint', { textContent: 'Isobar Logger for Android 1.3. MIT License, © 2026 Noah Dornhecker. Font: Barlow, SIL Open Font License 1.1.' }),
     ];
 
     const osrText = () => { const s = d(); return `OSR ×${s.osr_p}/×${s.osr_t}, IIR ${s.iir || 'off'}, ${s.rate > 0 ? s.rate + ' Hz' : 'max rate'}`; };

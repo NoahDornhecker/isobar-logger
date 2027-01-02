@@ -12,6 +12,11 @@ firmware/.vscode/c_cpp_properties.json
 firmware/.vscode/launch.json
 firmware/.vscode/ipch/
 
+# --- Compiled test of the sensor driver ---
+firmware/host_test/polling
+firmware/host_test/polling.exe
+firmware/host_test/*.pdb
+
 # --- OS / editor clutter ---
 Thumbs.db
 desktop.ini

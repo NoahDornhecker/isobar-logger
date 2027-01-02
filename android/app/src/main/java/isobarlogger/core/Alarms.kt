@@ -1,11 +1,12 @@
 package isobarlogger.core
 
-// Alarms (port of gui/alarms.py): pressure out of range, a sensor that stops sending, strong pulses. Only while
-// streaming live.
+// Alarms (port of gui/alarms.py): pressure out of range, a sensor that stops sending, strong pulses,
+// auto-save failing. Only while streaming live.
 //
 //   pressure  mean of the last second of sensor 1 below min or above max
 //   stopped   no samples from a running sensor for 2 s (or five sample intervals at a slow fixed rate); a broken connection
 //   pulse     a detected pulse with |peak| above the limit; shown for 10 s
+//   saving    auto-save is on and cannot write (always on, without a switch)
 
 const val STOPPED_S = 2.0
 const val PULSE_SHOW_S = 10.0
